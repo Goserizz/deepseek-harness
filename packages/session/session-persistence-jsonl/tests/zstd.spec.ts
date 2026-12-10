@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { appendFile, mkdir, mkdtemp, open, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { appendFileSync, renameSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { appendFile, mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { SessionSeq, SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { isImmutableSessionEvent, Session, SessionSeq, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -16,6 +19,8 @@ import {
   compressZstdFrame, createZstdFrameDecoder, decompressZstdFrame, decompressZstdPrefix, scanZstdFrames,
   type ZstdFrameDecoder,
 } from '../src/zstd.ts'
+import { readZstdSession } from '../src/cold-zstd.ts'
+import { JsonlPayloadCache } from '../src/payload-cache.ts'
 import { NodePrivateZstdFrameDecoder } from '../src/zstd-private-decoder.ts'
 import { PublicZstdFrameDecoder } from '../src/zstd-public-decoder.ts'
 import {
@@ -25,10 +30,6 @@ import {
 const MAGIC = Buffer.from([0x28, 0xB5, 0x2F, 0xFD])
 const roots: string[] = []
 const contexts: Context[] = []
-
-interface ZstdReaderInternals {
-  readZstdPrefix(buffer: Buffer, signal?: AbortSignal): Promise<{ events: SessionEvent[] }>
-}
 
 type HeaderRead = (
   this: FileHandle,
@@ -507,6 +508,214 @@ describe('JsonlSessionPersistence: default Zstandard encoding', () => {
     expect((await readAll(ctx.sessionPersistence, header.id)).events).toEqual([...oneTurnLog(), ...secondTurn])
   })
 
+  it('keeps immutable payloads from a large body frame across append, replacement and deletion', async () => {
+    const root = await freshRoot()
+    const ctx = await mount(root)
+    const header = meta('cold-revisions')
+    const path = logPath(root, header.cwd, header.id, 'zstd')
+    await mkdir(sessionDir(root, header.cwd, header.id), { recursive: true })
+    const headerFrame = await compressZstdFrame(`${JSON.stringify(toHeaderLine(header))}\n`)
+    const row = (seq: number, text: string) => JSON.stringify({
+      type: 'optional/opaque', seq, time: 5, ignorable: true, data: { nested: [{ text }] },
+    }) + '\n'
+    const payload = 'λ🦊'.repeat(90_000)
+    const first = await compressZstdFrame(row(0, payload) + row(1, 'first end'))
+    await writeFile(path, Buffer.concat([headerFrame, first]))
+    const initial = await readAll(ctx.sessionPersistence, header.id)
+    const retained = initial.events[0]!
+    expect(Object.getOwnPropertyDescriptor(retained, 'data')).toMatchObject({ enumerable: true, get: expect.any(Function) })
+    await appendFile(path, await compressZstdFrame(row(2, 'appended')))
+    const appended = await readAll(ctx.sessionPersistence, header.id)
+    expect(appended.events.map(event => event.seq)).toEqual([0, 1, 2])
+    await rename(path, `${path}.old`)
+    await writeFile(path, Buffer.concat([headerFrame, await compressZstdFrame(row(0, 'replaced'))]))
+    const replacement = await readAll(ctx.sessionPersistence, header.id)
+    expect(replacement.events[0]!.data).toEqual({ nested: [{ text: 'replaced' }] })
+    await rm(path)
+    await rm(`${path}.old`)
+    const data = retained.data as { nested: [{ text: string }] }
+    expect(data.nested[0].text).toBe(payload)
+    expect([retained, data, data.nested, data.nested[0]].every(Object.isFrozen)).toBe(true)
+    expect(JSON.parse(JSON.stringify(retained))).toEqual(JSON.parse(row(0, payload)))
+    expect(appended.events[2]!.data).toEqual({ nested: [{ text: 'appended' }] })
+  })
+
+  it.each(['explicit', 'routed'] as const)('pages the original %s event only after its append succeeds', async mode => {
+    const root = await freshRoot()
+    const ctx = await mount(root)
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId(`live-${mode}`))
+    let writer = mode === 'routed' ? await ctx.sessionPersistence.create(session.header) : undefined
+    session.append('turn/start', { turn: 1 })
+    const message = createUserMessage({ content: [{ type: 'text', text: '0123456789'.repeat(1024) }], source: { kind: 'user' } })
+    const event = session.append('user/message', message, { surfaceOp: 'append' })
+    writer ??= await ctx.sessionPersistence.create(session.header)
+    const snapshot = session.snapshotEvents()
+    const eager = event.data
+    const commit = () => mode === 'routed' ? ctx.sessions.flush(session) : writer.append(snapshot)
+    const service = ctx.sessionPersistence as typeof ctx.sessionPersistence & { persistBatch(): Promise<void> }
+    vi.spyOn(service, 'persistBatch').mockRejectedValueOnce(new Error('simulated append failure'))
+    await expect(commit()).rejects.toThrow('simulated append failure')
+    expect(event.data).toBe(eager)
+    await commit()
+    await writer.close()
+    expect(snapshot[1]).toBe(event)
+    expect(event.data).not.toBe(eager)
+    expect(event.data).toEqual(eager)
+    expect(Object.isFrozen(event.data.content)).toBe(true)
+    expect((await readAll(ctx.sessionPersistence, session.id)).events).toEqual(snapshot)
+  })
+
+  it('snapshots nested caller data before a queued append even when the batch and envelope are frozen', async () => {
+    const root = await freshRoot()
+    const ctx = await mount(root)
+    const header = meta('borrowed-frozen')
+    const writer = await ctx.sessionPersistence.create(header)
+    const data = { turn: 1 }
+    const row = Object.freeze({ type: 'turn/start' as const, seq: SessionSeq(0), time: 1, data })
+    const written = writer.append(Object.freeze([row]))
+    data.turn = 83
+    await written
+    await writer.close()
+    expect((await readAll(ctx.sessionPersistence, header.id)).events[0]?.data).toEqual({ turn: 1 })
+  })
+
+  it('keeps other live envelopes intact when an accessor replaces itself while the writer snapshots a batch', async () => {
+    const ctx = await mount(await freshRoot())
+    const original = Session.create(SessionId('snapshot-original'))
+    const other = Session.create(SessionId('snapshot-other'))
+    const input = (session: Session, text: string) => session.append('user/message', createUserMessage({
+      source: { kind: 'user' }, content: [{ type: 'text', text: text.repeat(2048) }],
+    }), { surfaceOp: 'append' })
+    const first = input(original, 'a')
+    const second = input(other, 'b')
+    const held = second.data
+    const batch = [first]
+    Object.defineProperty(batch, 0, { configurable: true, enumerable: true, get() {
+      Object.defineProperty(batch, 0, { value: second, enumerable: true })
+      return first
+    } })
+    const writer = await ctx.sessionPersistence.create(original.header)
+    await writer.append(batch)
+    await writer.close()
+    expect(second.data).toBe(held)
+    expect(first.data.content).not.toEqual(held.content)
+  })
+
+  it.each(['zstd', 'none'] as const)('publishes a large %s fork only after its complete seed is synced', async compression => {
+    const root = await freshRoot()
+    const ctx = await mount(root, compression)
+    await ctx.plugin(SessionStore)
+    const parent = ctx.sessions.create(SessionId('fork-parent'))
+    parent.append('turn/start', { turn: 1 })
+    for (let i = 0; i < 40; i++) {
+      parent.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: `${i}-${'λ'.repeat(8192)}` }], source: { kind: 'user' },
+      }), { surfaceOp: 'append' })
+    }
+    parent.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    const child = ctx.sessions.fork(parent, undefined, SessionId('fork-child'))
+    const seed = child.snapshotEvents()
+    expect(seed.every(isImmutableSessionEvent)).toBe(true)
+    const writer = await ctx.sessionPersistence.create(child.header, { inheritedEventCount: child.inheritedEventCount })
+    const path = logPath(root, child.header.cwd, child.id, compression)
+    const probe = await open(join(root, 'probe'), 'wx')
+    const prototype = Object.getPrototypeOf(probe) as FileHandle
+    await probe.close()
+    const writeFile = prototype.writeFile
+    let writes = 0
+    const fail = vi.spyOn(prototype, 'writeFile').mockImplementation(async function (this: FileHandle, ...args) {
+      if (++writes === 2) {
+        await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' })
+        throw new Error('failed to stage fork body')
+      }
+      await writeFile.apply(this, args)
+    })
+    await expect(writer.append(seed)).rejects.toThrow('failed to stage fork body')
+    fail.mockRestore()
+    await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect((await readdir(sessionDir(root, child.header.cwd, child.id))).filter(name => name !== 'session.lock')).toEqual([])
+    await expect(writer.append(Object.freeze(seed.slice(1)))).rejects.toThrow('append seq mismatch')
+    await writer.append(seed)
+    await writer.close()
+    if (compression === 'zstd') expect(scanZstdFrames(await readFile(path)).frames).toHaveLength(2)
+    const reader = await ctx.sessionPersistence.open(child.id, 'read')
+    try {
+      expect(reader.inheritedEventCount).toBe(parent.seq)
+      expect((await reader.read()).events).toEqual(seed)
+    } finally {
+      await reader.close()
+    }
+  })
+
+  it('rolls back partial copies of a large staged frame and retries the same immutable batch', async () => {
+    const root = await freshRoot()
+    const ctx = await mount(root)
+    await ctx.plugin(SessionStore)
+    const session = ctx.sessions.create(SessionId('staged-append'))
+    session.append('turn/start', { turn: 1 })
+    for (let i = 0; i < 6; i++) {
+      const text = randomBytes(160 * 1024).toString('base64')
+      session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }), { surfaceOp: 'append' })
+    }
+    const writer = await ctx.sessionPersistence.create(session.header)
+    await writer.flush()
+    const path = logPath(root, session.header.cwd, session.id, 'zstd')
+    const before = await readFile(path)
+    const seed = session.snapshotEvents()
+    const probe = await open(path, 'r')
+    const prototype = Object.getPrototypeOf(probe) as FileHandle
+    await probe.close()
+    const writeFile = prototype.writeFile
+    let copies = 0
+    const fail = vi.spyOn(prototype, 'writeFile').mockImplementation(async function (this: FileHandle, ...args) {
+      if (++copies === 2) throw new Error('partial staged copy failed')
+      await writeFile.apply(this, args)
+    })
+    await expect(writer.append(seed)).rejects.toThrow('partial staged copy failed')
+    fail.mockRestore()
+    expect(await readFile(path)).toEqual(before)
+    await writer.append(seed)
+    await writer.close()
+    expect(scanZstdFrames(await readFile(path)).frames).toHaveLength(2)
+    expect((await readAll(ctx.sessionPersistence, session.id)).events).toEqual(seed)
+  })
+
+  it('returns a verified retry prefix when replacement and append overlap the same cold read', async () => {
+    const root = await freshRoot()
+    const ctx = await mount(root)
+    const header = meta('changing-zstd')
+    const path = logPath(root, header.cwd, header.id, 'zstd')
+    await mkdir(sessionDir(root, header.cwd, header.id), { recursive: true })
+    const first = await compressZstdFrame(`${JSON.stringify(toHeaderLine(header))}\n`)
+    const row = (seq: number, marker: string) => JSON.stringify({
+      type: 'optional/opaque', seq, time: 1, ignorable: true, data: { marker, text: 'x'.repeat(1024) },
+    }) + '\n'
+    const old = row(0, 'before replacement')
+    const next = row(0, 'after replacement')
+    const appended = await compressZstdFrame(row(1, 'new append'))
+    await writeFile(path, Buffer.concat([first, await compressZstdFrame(old)]))
+    await writeFile(`${path}.next`, Buffer.concat([first, await compressZstdFrame(next)]))
+    let phase = 0
+    const store = JsonlPayloadCache.prototype.store
+    vi.spyOn(JsonlPayloadCache.prototype, 'store').mockImplementation(function (this: JsonlPayloadCache, line) {
+      if (phase === 0 && line.toString() === old.trimEnd()) {
+        renameSync(`${path}.next`, path)
+        phase++
+      } else if (phase === 1 && line.toString() === next.trimEnd()) {
+        appendFileSync(path, appended)
+        phase++
+      }
+      return store.call(this, line)
+    })
+    const service = ctx.sessionPersistence as typeof ctx.sessionPersistence & { readStoredLog(path: string, id: SessionId): Promise<{ events: SessionEvent[] }> }
+    const retry = await service.readStoredLog(path, header.id)
+    expect(phase).toBe(2)
+    expect(retry.events).toEqual([JSON.parse(next)])
+    const latest = await readAll(ctx.sessionPersistence, header.id)
+    expect(latest.events).toEqual([JSON.parse(next), JSON.parse(row(1, 'new append'))])
+  })
+
   it('lists from a multi-chunk header frame without decoding a corrupt event frame', async () => {
     const root = await freshRoot()
     const ctx = await mount(root)
@@ -526,8 +735,6 @@ describe('JsonlSessionPersistence: default Zstandard encoding', () => {
   })
 
   it('stops multi-frame inspection when cancellation arrives at a slice deadline', async () => {
-    const root = await freshRoot()
-    const ctx = await mount(root)
     const header = meta('cancel-zstd-frames')
     const headerFrame = await compressZstdFrame(`${JSON.stringify(toHeaderLine(header))}\n`)
     const eventFrame = await compressZstdFrame(`${JSON.stringify(oneTurnLog()[0])}\n`)
@@ -535,17 +742,15 @@ describe('JsonlSessionPersistence: default Zstandard encoding', () => {
     const stream = Buffer.concat([headerFrame, eventFrame, laterFrame])
     const controller = new AbortController()
     const reason = new Error('cancel after Zstandard decode starts')
-    const reader = ctx.sessionPersistence as unknown as ZstdReaderInternals
+    const payloads = new JsonlPayloadCache(error => { throw error })
     vi.spyOn(performance, 'now').mockReturnValueOnce(0).mockReturnValue(501)
-    const pending = reader.readZstdPrefix(stream, controller.signal)
+    const pending = readZstdSession(stream, payloads, controller.signal)
     queueMicrotask(() => { controller.abort(reason) })
 
     await expect(pending).rejects.toBe(reason)
   })
 
   it('continues decoding every frame after a slice deadline yields', async () => {
-    const root = await freshRoot()
-    const ctx = await mount(root)
     const header = meta('yield-zstd-frames')
     const events = oneTurnLog().slice(0, 2)
     const headerFrame = await compressZstdFrame(`${JSON.stringify(toHeaderLine(header))}\n`)
@@ -553,10 +758,10 @@ describe('JsonlSessionPersistence: default Zstandard encoding', () => {
       compressZstdFrame(`${JSON.stringify(event)}\n`)
     )))
     const stream = Buffer.concat([headerFrame, ...eventFrames])
-    const reader = ctx.sessionPersistence as unknown as ZstdReaderInternals
+    const payloads = new JsonlPayloadCache(error => { throw error })
     vi.spyOn(performance, 'now').mockReturnValueOnce(0).mockReturnValue(501)
 
-    const prefix = await reader.readZstdPrefix(stream)
+    const prefix = await readZstdSession(stream, payloads)
 
     expect(prefix.events).toEqual(events)
   })

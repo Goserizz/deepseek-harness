@@ -23,6 +23,10 @@ import { ToolHistoryProjection } from './tool-history.ts'
 import type { ToolHistory } from '@deepseek-ai/dsh-llm'
 
 import { buildForkSeed } from './fork.ts'
+import { copyBackedEvent, freezeLiveEvent, projectionStorageOf } from './event-data.ts'
+
+export { isImmutableSessionEvent, releaseSessionEventData, withSessionEventData } from './event-data.ts'
+export type { SessionEventDataReader } from './event-data.ts'
 
 export { buildForkSeed } from './fork.ts'
 export * from './types.ts'
@@ -225,14 +229,16 @@ function assertSessionEventEnvelope(value: unknown, index: number): asserts valu
   const type = event['type']
   const seq = event['seq']
   const time = event['time']
+  const data = event['data']
   if (typeof type !== 'string'
     || typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0 || Object.is(seq, -0)
     || typeof time !== 'number' || !Number.isSafeInteger(time)
-    || event['data'] === undefined
+    || data === undefined
     || (event['ignorable'] !== undefined && event['ignorable'] !== true)) {
     throw new Error(`seed event at index ${index} has an invalid event envelope`)
   }
-  validateSessionEventData(event as SessionEvent, `seed ${type} at index ${index}`)
+  const payload = { type, data }
+  validateSessionEventData(payload as SessionEvent, `seed ${type} at index ${index}`)
   switch (type) {
     case 'request/header':
     case 'developer/message':
@@ -241,7 +247,7 @@ function assertSessionEventEnvelope(value: unknown, index: number): asserts valu
     case 'assistant/attempt':
     case 'assistant/message':
     case 'tool/result':
-      assertCurrentLlmShape(event, index)
+      assertCurrentLlmShape(payload, index)
       break
   }
 }
@@ -537,9 +543,9 @@ function snapshotAppend(
 }
 
 /** Construct and validate one live event from detached inputs. */
-function createAppendEvent(snapshot: ReturnType<typeof snapshotAppend>, seq: SessionSeq): SessionEvent {
+function createAppendEvent(snapshot: ReturnType<typeof snapshotAppend>, seq: SessionSeq, owner: WeakRef<SurfaceManager>): SessionEvent {
   const { type, data, surface } = snapshot
-  const event = deepFreeze({ type, seq, time: Date.now(), data, ...surface } as SessionEvent)
+  const event = freezeLiveEvent({ type, seq, time: Date.now(), data, ...surface } as SessionEvent, owner)
   validateSessionEventData(event, `session event "${type}" at seq ${seq}`)
   return event
 }
@@ -557,6 +563,7 @@ export class Session {
   private batchPublication: SessionEvent | undefined
   /** Single incremental owner of surface acceptance and projection state. */
   private readonly surfaceManager: SurfaceManager
+  private readonly surfaceOwner: WeakRef<SurfaceManager>
 
   /** The ordered surface over this session's event log. */
   get surface(): SessionSurface {
@@ -666,6 +673,7 @@ export class Session {
     projections: readonly SessionMessageProjection[] = [],
   ) {
     this.surfaceManager = new SurfaceManager(this.log, SessionLogOffset(0), projections)
+    this.surfaceOwner = new WeakRef(this.surfaceManager)
     const restoredHeader = mode === 'snapshot' ? undefined : validateRestoredSessionHeader(id, header)
     if (seed !== undefined) {
       // Validate the seed to the SAME invariants `append` enforces, so a
@@ -676,9 +684,11 @@ export class Session {
       // a bad seed would surface only later as a backend rejection or a silent
       // divergence between the live log and disk.
       for (const [index, source] of seed.entries()) {
-        // The seed is a persistence/replay boundary: validate and detach the
-        // complete event in one lossless-JSON pass.
-        const snapshot = mode === 'snapshot' ? snapshotJsonValue(source) : source
+        // A fork can borrow immutable payload storage. Other borrowed seed events must be detached.
+        const backing = projectionStorageOf(source)
+        if (backing !== undefined) this.surfaceManager.useProjectionStorage(backing)
+        const borrowed = mode === 'snapshot' ? copyBackedEvent(source, this.surfaceOwner) : undefined
+        const snapshot = mode === 'snapshot' ? borrowed ?? snapshotJsonValue(source) : source
         if (snapshot === undefined) {
           throw new Error(`seed event at index ${index} is not losslessly JSON-serializable`)
         }
@@ -694,7 +704,7 @@ export class Session {
         } catch (error: unknown) {
           throw new Error(`invalid seed event at index ${index}: ${error instanceof Error ? error.message : 'invalid surface metadata'}`)
         }
-        this.log.push(mode === 'snapshot' ? deepFreeze(snapshot) : snapshot)
+        this.log.push(mode === 'snapshot' && borrowed === undefined ? freezeLiveEvent(snapshot, this.surfaceOwner) : snapshot)
       }
     }
     this.firstLiveSeq = SessionLogOffset(this.log.length)
@@ -810,8 +820,8 @@ export class Session {
 
   /**
    * Append one typed event to the log and synchronously notify observers via
-   * the store-owned, module-private publication hooks. The hot path never blocks
-   * on I/O — persistence plugins buffer asynchronously. Once the event enters
+   * the store-owned, module-private publication hooks. Persistence plugins own
+   * durable writes. Historical reference checks may read backed payloads. Once the event enters
    * the log, the append is committed: observer failures are logged and
    * contained per listener, so they do not change the return value or prevent
    * later listeners from observing the same accepted event.
@@ -865,7 +875,7 @@ export class Session {
     const snapshot = snapshotAppend(type, data, opts[0], `session event "${type}"`)
     // Payload getters can detach the Session while the snapshots are read.
     const entry = this.publicationEntry()
-    const event = createAppendEvent(snapshot, SessionSeq(this.log.length))
+    const event = createAppendEvent(snapshot, SessionSeq(this.log.length), this.surfaceOwner)
     this.commit(event, entry)
     return event
   }
@@ -888,7 +898,7 @@ export class Session {
     // Payload getters may append to or detach the Session.
     const entry = this.publicationEntry()
     const startSeq = this.log.length
-    const events = snapshots.map((snapshot, index) => createAppendEvent(snapshot, SessionSeq(startSeq + index)))
+    const events = snapshots.map((snapshot, index) => createAppendEvent(snapshot, SessionSeq(startSeq + index), this.surfaceOwner))
     const acceptSurface = this.surfaceManager.prepareBatch(events)
     if (entry !== undefined) entry.appending = true
     try {
@@ -933,15 +943,15 @@ export class Session {
       throw new Error(`plugin record "${type}" carries non-JSON-serializable data`)
     }
     const entry = this.publicationEntry()
-    const record: unknown = deepFreeze({
+    const record: unknown = {
       type,
       seq: SessionSeq(this.log.length),
       time: Date.now(),
       data: dataSnapshot,
       ignorable: true,
-    })
+    }
     assertPluginRecordEvent(record)
-    this.commit(record, entry)
+    this.commit(freezeLiveEvent(record, this.surfaceOwner), entry)
     return record.seq
   }
 
@@ -1051,10 +1061,8 @@ export class Session {
     return this.toolHistoryProjection.snapshot()
   }
 
-  /** The derived-message cache: frozen projections, extended per unseen node. */
-  private derived: Message[] = []
-  /** Surface position (nodes projected) the cache has reached. */
-  private derivedNodes = 0
+  /** Shared identities for derived messages still held by a caller or the log. */
+  private derived = new WeakMap<SessionEvent, WeakRef<Message> | null>()
   /** {@link SurfaceManager.contentGeneration} the cache was built under. */
   private derivedGeneration = 0
 
@@ -1068,35 +1076,40 @@ export class Session {
    * {@link deriveEventMessage}, with logged message projections applied
    * without changing node membership or message identity.
    *
-   * CACHED: pure tail growth costs O(new nodes); a replacement or message projection
-   * ({@link SessionSurface.contentGeneration}) rebuilds. The returned array is
-   * a fresh snapshot per call (later appends never grow an array a caller
-   * already holds); the `Message` objects in it are SHARED and **deep-frozen**.
+   * The returned array is a fresh snapshot. Unchanged messages are reused while
+   * held by a caller. A replacement or message projection invalidates cached
+   * identities through {@link SessionSurface.contentGeneration}.
    * Unchanged content reuses frozen event data; projected blocks are frozen
    * derived copies. Consumers cannot mutate the log through either form.
    * @returns a fresh array of the shared, frozen derived history.
    */
   deriveMessages(): Message[] {
-    const surface = this.surface
-    const nodes = surface.nodes
-    const generation = surface.contentGeneration
+    this.refreshMessageCache()
+    const messages: Message[] = []
+    for (const seq of this.surface.nodes) {
+      // Surface nodes name committed positions in this log.
+      const message = this.cachedMessage(this.log[seq]!)
+      if (message !== null) messages.push(message)
+    }
+    return messages
+  }
+
+  private refreshMessageCache(): void {
+    const generation = this.surface.contentGeneration
     if (generation !== this.derivedGeneration) {
-      this.derived = []
-      this.derivedNodes = 0
+      this.derived = new WeakMap()
       this.derivedGeneration = generation
     }
-    for (const seq of nodes.slice(this.derivedNodes)) {
-      // Surface sequences are built from this.log — seq is always a valid
-      // index by construction. The non-null assertion expresses that invariant.
-      // oxlint-disable-next-line typescript/no-non-null-assertion
-      const msg = this.deriveEventMessage(this.log[seq]!)
-      // A surface node is one of the five message-producing types, but an
-      // empty-content assistant/message (a max-tokens step that hosts only
-      // usage) derives to null and must not enter the transcript.
-      if (msg) this.derived.push(msg)
-    }
-    this.derivedNodes = nodes.length
-    return [...this.derived]
+  }
+
+  private cachedMessage(event: SessionEvent): Message | null {
+    const ref = this.derived.get(event)
+    if (ref === null) return null
+    const held = ref?.deref()
+    if (held !== undefined) return held
+    const message = this.surfaceManager.deriveEventMessage(event)
+    this.derived.set(event, message === null ? null : new WeakRef(message))
+    return message
   }
 
   /**
@@ -1106,7 +1119,8 @@ export class Session {
    * @returns the derived message, or null when the event produces none.
    */
   deriveEventMessage(event: SessionEvent): Message | null {
-    return this.surfaceManager.deriveEventMessage(event)
+    this.refreshMessageCache()
+    return event === this.log[event.seq] ? this.cachedMessage(event) : this.surfaceManager.deriveEventMessage(event)
   }
 }
 

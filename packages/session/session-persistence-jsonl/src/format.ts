@@ -13,6 +13,7 @@ import {
   SESSION_FORMAT_VERSION,
   KNOWN_SESSION_EVENT_TYPES,
   SessionLogOffset,
+  withSessionEventData,
 } from '@deepseek-ai/dsh-session'
 import type {
   SessionEvent,
@@ -22,9 +23,10 @@ import type {
 } from '@deepseek-ai/dsh-session'
 import { parseSessionFormatLogFilename, sessionFormatLogFilename, SessionFormatUnsupportedMigrationError } from '@deepseek-ai/dsh-session-format'
 import type { SessionFormatEvent } from '@deepseek-ai/dsh-session-format'
-import type { SessionFormatRecovery, SessionFormatRestore } from '@deepseek-ai/dsh-session-format'
+import { SessionFormatEventCollector, type SessionFormatArtifactDecoder, type SessionFormatRecovery } from '@deepseek-ai/dsh-session-format'
 import { sessionFormatCatalog } from '@deepseek-ai/dsh-session-format-catalog'
-import { assertV4RowAdmission, assertReleasedV4Relationships } from '@deepseek-ai/dsh-session-format-v3-to-v4'
+import { assertV4RowAdmission, assertReleasedV4Relationships, releasedV4SessionFormatCodec } from '@deepseek-ai/dsh-session-format-v3-to-v4'
+import { freezeStoredJson, INLINE_EVENT_BYTES, type JsonlPayloadCache } from './payload-cache.ts'
 import {
   SessionFormatUnsupportedError,
   sessionFormatVersionRefusal,
@@ -346,7 +348,7 @@ function refuseForeignFormatVersion(parsed: object): void {
 }
 
 /** Parse one complete header record supplied independently from event rows. */
-function parseHeaderRecord(record: Buffer): { readonly meta: SessionHeader; readonly restore: SessionFormatRestore } {
+function parseHeaderRecord(record: Buffer): { readonly meta: SessionHeader; readonly decoder: SessionFormatArtifactDecoder } {
   if (record.length === 0 || record.at(-1) !== 0x0A || record.indexOf(0x0A) !== record.length - 1) {
     throw new Error('empty or header-less session log')
   }
@@ -364,17 +366,14 @@ function parseHeaderRecord(record: Buffer): { readonly meta: SessionHeader; read
   if (!isHeaderLine(parsed)) {
     throw new Error('corrupt session log: first line is not a session header')
   }
-  let restore: SessionFormatRestore
+  let decoder: SessionFormatArtifactDecoder
   try {
-    restore = sessionFormatCatalog.createRestore(parsed, {
-      recovery: 'strict',
-      validation: 'transformed',
-    })
+    decoder = releasedV4SessionFormatCodec.createDecoder(parsed, 'strict')
   } catch {
     /* v8 ignore next -- isHeaderLine matches the current codec; this preserves classification if it tightens. */
     throw new Error('corrupt session log: first line is not a session header')
   }
-  return { meta: fromHeaderLine(parsed).meta, restore }
+  return { meta: fromHeaderLine(parsed).meta, decoder }
 }
 
 /**
@@ -385,7 +384,8 @@ function parseHeaderRecord(record: Buffer): { readonly meta: SessionHeader; read
  */
 export class SessionLogScanner {
   private readonly meta: SessionHeader
-  private readonly restore: SessionFormatRestore
+  private readonly decoder: SessionFormatArtifactDecoder
+  private readonly collector = new SessionFormatEventCollector()
   private eventCount = 0
   private fragments: Buffer[] = []
   private fragmentBytes = 0
@@ -402,10 +402,11 @@ export class SessionLogScanner {
   constructor(
     headerRecord: Buffer,
     private readonly recovery: SessionFormatRecovery = 'recoverable',
+    private readonly payloads?: JsonlPayloadCache,
   ) {
     const parsed = parseHeaderRecord(headerRecord)
     this.meta = parsed.meta
-    this.restore = parsed.restore
+    this.decoder = parsed.decoder
     this.inputBytes = headerRecord.length
     this.committedBytes = headerRecord.length
   }
@@ -464,7 +465,11 @@ export class SessionLogScanner {
    */
   finish(): SessionLogScan {
     this.finished = true
-    const artifact = this.restore.finish()
+    const artifact = {
+      header: this.decoder.header,
+      inheritedEventCount: this.decoder.finish(this.collector),
+      events: this.collector.values,
+    }
     assertReleasedV4Relationships(artifact, KNOWN_SESSION_EVENT_TYPES)
     return {
       meta: this.meta,
@@ -502,7 +507,7 @@ export class SessionLogScanner {
       return
     }
     try {
-      this.restore.decodeRow(decoded)
+      this.decoder.decodeRow(decoded, this.collector)
     } catch (error: unknown) {
       // Unsupported current-format rows have already been refused before recovery.
       /* v8 ignore next -- every production Session format decoder rejects with Error. */
@@ -515,6 +520,17 @@ export class SessionLogScanner {
       if (typeof decoded === 'object' && decoded !== null
         && (decoded as { type?: unknown }).type === 'turn/end') throw issue
       return
+    }
+    if (this.payloads !== undefined) {
+      const events = this.collector.values as SessionEvent[]
+      const event = events[this.eventCount]!
+      if (line.length <= INLINE_EVENT_BYTES) {
+        freezeStoredJson(event)
+      } else {
+        // A sliced JSON string in `type` can otherwise pin the entire decoded row.
+        event.type = Buffer.from(event.type).toString() as SessionEvent['type']
+        events[this.eventCount] = withSessionEventData(event, this.payloads.store(line))
+      }
     }
     this.eventCount += 1
     this.committedBytes = endByte

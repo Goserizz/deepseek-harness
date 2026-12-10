@@ -55,9 +55,10 @@ export interface SystemPromptDecisionInput {
 }
 
 /** Committed events from the newest backward; the restore scans stop at the first match. */
-function eventsNewestFirst(session: Session): readonly SessionEvent[] {
-  // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-  return session.snapshotEvents().toReversed()
+function* eventsNewestFirst(session: Session): Iterable<SessionEvent> {
+  // oxlint-disable-next-line typescript/no-deprecated -- The restore scan reads immutable event envelopes.
+  const events = session.snapshotEvents()
+  for (let index = events.length - 1; index >= 0; index--) yield events[index]!
 }
 
 /**
@@ -81,8 +82,8 @@ export class SystemPromptProjection {
       // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
       const event = this.session.eventAt(seq)
       if (event?.type !== 'system/message') continue
-      const content = event.data.message.content
-      const text = content.length === 0 ? '' : textOf(event.data.message)
+      const { message } = event.data
+      const text = message.content.length === 0 ? '' : textOf(message)
       nodes.push({ seq, text })
     }
     return nodes
@@ -134,10 +135,12 @@ export class RuntimeContextProjection {
   constructor(ctx: Context, session: Session) {
     const surface = new Set(session.surface.nodes)
     for (const event of eventsNewestFirst(session)) {
-      if (event.type !== 'user/message' || !isOwned(event.data)) continue
+      if (event.type !== 'user/message') continue
+      const message = event.data
+      if (!isOwned(message)) continue
       this.retained ??= null
       if (surface.has(event.seq)) {
-        this.retained = { seq: event.seq, sections: sectionsOf(event.data) }
+        this.retained = { seq: event.seq, sections: sectionsOf(message) }
         break
       }
     }

@@ -27,6 +27,13 @@ export interface SessionObservation extends Disposable {
    * header, cursor, or projections never copies the log.
    */
   readonly events: readonly SessionEvent[]
+  /**
+   * Read a half-open window within this cut. Older observation providers expose only `events`.
+   * @param start - inclusive sequence offset.
+   * @param end - exclusive sequence offset.
+   * @returns immutable events up to this observation's captured cursor.
+   */
+  readRange?(start: SessionLogOffsetType, end: SessionLogOffsetType): readonly SessionEvent[]
   /** Last observed event seq, or -1 for an empty log. */
   readonly cursor: SessionSeqCursor
   /** Durable source revision for a cold prepared observation. */
@@ -281,6 +288,7 @@ export class SessionObservationReader {
         header: entry.session.header,
         inheritedEventCount: entry.session.inheritedEventCount,
         events: entry.events,
+        readRange: (start, end) => Object.freeze(entry.events.slice(start, end)),
         cursor: entry.events.at(-1)?.seq ?? -1,
         revision: entry.revision,
         ...projections === undefined ? {} : { projections },
@@ -308,6 +316,10 @@ export class SessionObservationReader {
     // below `seq` is the same array whenever a consumer first reads `events`.
     const seq = session.seq
     let materialized: readonly SessionEvent[] | undefined
+    const readRange = (start: SessionLogOffsetType, end: SessionLogOffsetType): readonly SessionEvent[] => {
+      // oxlint-disable-next-line typescript/no-deprecated -- This reader owns the live Session history bridge.
+      return session.snapshotEvents(start, SessionLogOffset(Math.min(seq, end)))
+    }
     let projections: ProjectionSnapshot | undefined
     try {
       projections = projectionMode === 'none'
@@ -326,9 +338,9 @@ export class SessionObservationReader {
         source: 'live',
         header: session.header,
         inheritedEventCount: session.inheritedEventCount,
+        readRange,
         get events() {
-          // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-          materialized ??= session.snapshotEvents(SessionLogOffset(0), seq)
+          materialized ??= readRange(SessionLogOffset(0), seq)
           return materialized
         },
         cursor: seq === 0 ? -1 : SessionSeq(seq - 1),

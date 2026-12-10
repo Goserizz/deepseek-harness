@@ -51,36 +51,19 @@ const CLOSER_TEXT = {
  * @returns the synthetic closer events to append after `events`, in order; empty when the log is already balanced.
  */
 export function openTurnClosers(events: readonly SessionEvent[], cause: OpenTurnCloseCause): SessionEvent[] {
-  let openTurn: number | null = null
+  const startIndex = events.findLastIndex(event => event.type === 'turn/start' || event.type === 'turn/end')
+  const start = events[startIndex]
+  const last = events.at(-1)
+  if (start?.type !== 'turn/start' || last === undefined) return []
+  const openTurn = start.data.turn
   let openStep: number | null = null
   const recovery = new ToolCallRecovery(cause)
-  for (const event of events) {
+  for (let index = startIndex; index < events.length; index++) {
+    const event = events[index]!
     recovery.observe(event)
-    switch (event.type) {
-      case 'turn/start':
-        openTurn = event.data.turn
-        openStep = null
-        break
-      case 'turn/end':
-        openTurn = null
-        openStep = null
-        break
-      case 'step/start':
-        openStep = event.data.step
-        break
-      case 'step/end':
-        openStep = null
-        break
-      // Other event types do not move the turn/step boundary cursor.
-      default:
-        break
-    }
+    if (event.type === 'step/start') openStep = event.data.step
+    if (event.type === 'step/end') openStep = null
   }
-
-  // Balanced log (no open tail turn): nothing to close. An open turn implies
-  // `events` is non-empty (its turn/start was logged), so `last` exists.
-  const last = events.at(-1)
-  if (openTurn === null || last === undefined) return []
 
   // The last real event supplies the seq base and the timestamp for the
   // synthetic closers (reusing the last timestamp keeps them deterministic and
@@ -121,23 +104,26 @@ export class ToolCallRecovery {
       case 'step/end':
         this.pendingCalls.clear()
         break
-      case 'assistant/message':
-        for (const block of event.data.message.content) {
+      case 'assistant/message': {
+        const { message, turn, step } = event.data
+        for (const block of message.content) {
           if (block.type === 'tool-call') {
-            this.pendingCalls.set(block.id, { turn: event.data.turn, step: event.data.step })
+            this.pendingCalls.set(block.id, { turn, step })
           }
         }
         break
+      }
       case 'tool/call': {
         const entry = this.pendingCalls.get(event.data.callId)
         if (entry) entry.callSeq = event.seq
         break
       }
       case 'tool/result': {
-        const callId = event.data.message.source.callId
+        const { message, turn, step } = event.data
+        const callId = message.source.callId
         const entry = this.pendingCalls.get(callId)
         if (event.surfaceOp === 'append' && entry !== undefined
-          && entry.turn === event.data.turn && entry.step === event.data.step) {
+          && entry.turn === turn && entry.step === step) {
           this.pendingCalls.delete(callId)
         }
         break

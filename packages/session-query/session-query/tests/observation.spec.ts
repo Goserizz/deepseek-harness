@@ -199,6 +199,8 @@ describe('SessionObservationReader live path', () => {
     using later = await reader.read(session.id, { projectionMode: 'none' })
 
     expect(observed.cursor).toBe(0)
+    expect(observed.readRange?.(SessionLogOffset(0), SessionLogOffset(2)).map(event => event.type)).toEqual(['turn/start'])
+    expect(observed.readRange?.(SessionLogOffset(1), SessionLogOffset(2))).toEqual([])
     expect(observed.events.map(event => event.type)).toEqual(['turn/start'])
     expect(later.cursor).toBe(1)
     expect(later.events.map(event => event.type)).toEqual(['turn/start', 'turn/end'])

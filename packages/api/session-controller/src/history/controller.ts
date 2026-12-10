@@ -217,7 +217,7 @@ export function history(observation: SessionObservation, request: Omit<SessionPa
     throw new RemoteError('gateway/bad-request', `session history cut ${String(cursor)} exceeds ${String(observation.cursor)}`, {})
   }
   const page = paginate(
-    observation.events,
+    observation,
     request.beforeSeq === undefined ? undefined : SessionLogOffset(request.beforeSeq),
     request.maxMessages,
     cursor,

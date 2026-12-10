@@ -122,7 +122,7 @@ export function rejectNotFound(address: SessionAddress): never {
 
 /**
  * Cut one message-aligned backwards page from a contiguous event prefix.
- * @param events - contiguous events starting at seq 0.
+ * @param source - observation or contiguous events starting at seq 0.
  * @param beforeSeq - exclusive upper offset of an older page.
  * @param maxMessages - message budget.
  * @param throughSeq - inclusive log cut.
@@ -130,40 +130,45 @@ export function rejectNotFound(address: SessionAddress): never {
  * @returns the page events and whether older events remain.
  */
 export function paginate(
-  events: readonly SessionEvent[],
+  source: SessionObservation | readonly SessionEvent[],
   beforeSeq: SessionLogOffsetType | undefined,
   maxMessages: number,
   throughSeq: SessionSeqCursor,
   turnWindow?: SessionPageRequest['turnWindow'],
-): { readonly events: SessionEvent[]; readonly hasMore: boolean } {
+): { readonly events: readonly SessionEvent[]; readonly hasMore: boolean } {
   const end = SessionLogOffset(Math.min(throughSeq + 1, beforeSeq ?? throughSeq + 1))
   let count = 0
   let turns = 0
   let cut = SessionLogOffset(0)
-  for (let index = end - 1; index >= 0; index--) {
-    const event = events[index] as SessionEvent
-    if (turnWindow !== undefined && event.type === 'turn/start') {
-      turns++
-      if (count >= turnWindow.minMessages && turns >= turnWindow.minTurns) {
-        cut = SessionLogOffset(index)
-        break
-      }
-    }
-    if (!MESSAGE_TYPES.has(event.type) || !isAppendSurfaceEvent(event)) continue
-    count++
-    const sources = event.sourceEventSeqs
-    let groupStart = event.seq
-    if (sources !== undefined) {
-      for (const source of sources) {
-        if (source < groupStart) groupStart = source
-      }
-    }
-    if (count >= maxMessages) {
-      cut = SessionLogOffset(groupStart)
-      break
-    }
+  const read = (start: SessionLogOffsetType, stop: SessionLogOffsetType) => {
+    if ('events' in source) return source.readRange?.(start, stop) ?? source.events.slice(start, stop)
+    return source.slice(start, stop)
   }
-  return { events: events.slice(cut, end), hasMore: cut > 0 }
+  // Only envelopes are inspected to locate the page. Individual payloads are
+  // needed later, when the selected page is serialized for the caller.
+  search: for (let stop = end; stop > 0;) {
+    const start = SessionLogOffset(Math.max(0, stop - 128))
+    const window = read(start, stop)
+    for (let i = window.length - 1; i >= 0; i--) {
+      const event = window[i]!
+      if (turnWindow !== undefined && event.type === 'turn/start') {
+        turns++
+        if (count >= turnWindow.minMessages && turns >= turnWindow.minTurns) {
+          cut = SessionLogOffset(event.seq)
+          break search
+        }
+      }
+      if (!MESSAGE_TYPES.has(event.type) || !isAppendSurfaceEvent(event)) continue
+      if (++count >= maxMessages) {
+        let groupStart = event.seq
+        for (const seq of event.sourceEventSeqs ?? []) if (seq < groupStart) groupStart = seq
+        cut = SessionLogOffset(groupStart)
+        break search
+      }
+    }
+    stop = start
+  }
+  return { events: read(cut, end), hasMore: cut > 0 }
 }
 
 /**

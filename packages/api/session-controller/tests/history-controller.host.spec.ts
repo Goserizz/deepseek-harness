@@ -102,6 +102,26 @@ describe('HistoryController passive reads', () => {
     expect(page.records.at(-1)?.event.seq).toBe(f.session.seq - 1)
   })
 
+  it('reads a message-aligned live page without making a full-history snapshot', async () => {
+    const f = await fixture()
+    for (let turn = 1; turn <= 300; turn++) {
+      f.session.append('turn/start', { turn })
+      f.session.append('assistant/message', {
+        turn, step: 1, stream: [],
+        message: createMessage({ role: 'assistant', content: [{ type: 'text', text: String(turn) }], source: { kind: 'model', provider: 'p', model: 'm' } }),
+      }, { surfaceOp: 'append' })
+      f.session.append('turn/end', { turn, reason: { kind: 'completed' } })
+    }
+    const snapshot = vi.spyOn(f.session, 'snapshotEvents')
+    const page = await f.history.events({ address: f.address, maxMessages: 3 }, f.abort.signal)
+    expect(page.records.map(r => Number(r.event.seq))).toEqual([892, 893, 894, 895, 896, 897, 898, 899])
+    expect(page.hasMore).toBe(true)
+    for (const [start, end] of snapshot.mock.calls) {
+      expect(start).toBeGreaterThan(0)
+      expect(Number(end) - Number(start)).toBeLessThanOrEqual(128)
+    }
+  })
+
   it('keeps the append copy a model-facing replacement shadowed', async () => {
     const f = await fixture()
     f.session.append('turn/start', { turn: 1 })
