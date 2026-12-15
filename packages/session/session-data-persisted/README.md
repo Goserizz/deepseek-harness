@@ -1,5 +1,5 @@
 ---
-description: "The persisted SessionData service for compositions and maintainers creating, opening, forking, or debugging in-memory Session logs that the mounted session persistence backend stores."
+description: "The persisted SessionData service for compositions and maintainers creating, opening, forking, or debugging Session logs that the mounted session persistence backend stores."
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`dsh-session-data-persisted` lets Agents create new Sessions, resume stored Sessions for writing, read stored Sessions as snapshots, and start fork children with their complete inherited log. Each open Session keeps its events in memory, and the mounted session persistence backend stores them. Without a backend, created Sessions stay in memory and every open reports `SessionPersistenceNotFoundError`. Choose it for every composition that creates or resumes Agents; the shipped base and SDK bundles mount it. The main cost is one complete in-memory log per open Session.
+`dsh-session-data-persisted` lets Agents create new Sessions, resume stored Sessions for writing, read stored Sessions as snapshots, and start fork children with their complete inherited log. Each open Session retains the event envelopes. The backend can supply payloads on demand. Without a backend, created Sessions stay in memory and every open reports `SessionPersistenceNotFoundError`. Choose it for every composition that creates or resumes Agents; the shipped base and SDK bundles mount it.
 
 ## Table of Contents
 
@@ -82,7 +82,7 @@ The service builds on the array-backed Session data in `dsh-session-data`. `Read
 | File | Role |
 |---|---|
 | [`src/index.ts`](src/index.ts) | Plugin entry: `PersistedSessionDataService`, creation, and both open modes |
-| [`src/data.ts`](src/data.ts) | `ReadonlyPersistedSessionData` and its writable subclass `PersistedSessionData`: in-memory logs with forks and an optional owned write handle with ordered flush and close |
+| [`src/data.ts`](src/data.ts) | `ReadonlyPersistedSessionData` and its writable subclass `PersistedSessionData`: event envelopes with forks and an optional owned write handle with ordered flush and close |
 
 </details>
 
@@ -117,7 +117,7 @@ None of its own; closers append after the stored history, so the reusable reques
 These limits define what the service does not yet own. They are current package constraints, not a task backlog.
 
 - **Live events reach storage through the backend, not through the data** — after the Session enters the store, the persistence backend's `session/event` listener stores each committed event; `flush()` writes only events appended before that point.
-- **Each open Session holds its complete log in memory** — both open modes read the whole stored log before returning.
+- **Both open modes read the entire log** — retained memory grows with the number of event envelopes. Reading a payload can require synchronous storage access.
 - **Memory-only data cannot be reopened** — without a backend, `open` reports `SessionPersistenceNotFoundError` even for a Session this service created.
 
 <a id="dev-note"></a>

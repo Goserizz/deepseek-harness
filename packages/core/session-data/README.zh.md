@@ -39,6 +39,8 @@ import type { ReadonlySessionData, SessionData, SessionStateDefinition } from '@
 
 ### 只读数据与可写数据
 
+快照保留不可变的事件信封。即使句柄已关闭，访问 `event.data` 时仍可能同步读取已存储的载荷。
+
 `ReadonlySessionData` 暴露 `header`、`inheritedEventCount`、`seq`、`isEmpty`、可选的 `persistedEventCount`、`readEvents(from?, to?)`、`eventAt(seq)`、`snapshotEvents(from?, to?)`、`getState(key)`、`getStates(keys?)` 与 `fork(childId, options)`。`eventAt` 与 `snapshotEvents` 是同步过渡读法，新代码使用 `readEvents`。`SessionData` 增加 `append(events)`、`flush()`、`close()` 与 `readonlyView()`，并持有写句柄直到 `close()`；只读实例以 `HarnessError` 错误码 `SESSION_DATA_READONLY` 拒绝 `append`。可写实例从 `readonlyView()` 返回一个缓存的转发只读视图，只读实例返回自身，数据关闭后视图仍可读取；经模块增强的 `Session.readonlyView()` 返回同一个视图。
 
 <a id="register-and-read-state"></a>
