@@ -10,6 +10,7 @@ import type { Message } from '@deepseek-ai/dsh-llm'
 import { SESSION_FORMAT_VERSION, SessionLogOffset } from './types.ts'
 import type { SessionEvent, SessionHeader, SessionHeaderMeta, SessionId, SessionSeedEventState, SurfaceEventType } from './types.ts'
 import { validateSessionEventData } from './surface.ts'
+import { copyBackedEvent, freezeSessionEvent } from './event-data.ts'
 
 /** Validate and freeze one detached creation header in place. */
 function validateSessionHeader(id: SessionId, input: unknown): SessionHeader {
@@ -114,14 +115,16 @@ function assertSessionEventEnvelope(value: unknown, index: number): asserts valu
   const type = event['type']
   const seq = event['seq']
   const time = event['time']
+  const data = event['data']
   if (typeof type !== 'string'
     || typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0 || Object.is(seq, -0)
     || typeof time !== 'number' || !Number.isSafeInteger(time)
-    || event['data'] === undefined
+    || data === undefined
     || (event['ignorable'] !== undefined && event['ignorable'] !== true)) {
     throw new Error(`seed event at index ${index} has an invalid event envelope`)
   }
-  validateSessionEventData(event as SessionEvent, `seed ${type} at index ${index}`)
+  const payload = { type, data }
+  validateSessionEventData(payload as SessionEvent, `seed ${type} at index ${index}`)
   switch (type) {
     case 'request/header':
     case 'developer/message':
@@ -130,7 +133,7 @@ function assertSessionEventEnvelope(value: unknown, index: number): asserts valu
     case 'assistant/attempt':
     case 'assistant/message':
     case 'tool/result':
-      assertCurrentLlmShape(event, index)
+      assertCurrentLlmShape(payload, index)
       break
   }
 }
@@ -359,9 +362,9 @@ export type SessionSeedMode = 'snapshot' | SessionSeedEventState
  * @throws when the event is not losslessly JSON-serializable, has an invalid envelope, or its seq is not `index`.
  */
 export function validateSeedEvent(source: SessionEvent, index: number, mode: SessionSeedMode): SessionEvent {
-  // The seed is a persistence/replay boundary: validate and detach the
-  // complete event in one lossless-JSON pass.
-  const snapshot = mode === 'snapshot' ? snapshotJsonValue(source) : source
+  // Only exact immutable envelopes may share payload storage with a fork.
+  const borrowed = mode === 'snapshot' ? copyBackedEvent(source) : undefined
+  const snapshot = mode === 'snapshot' ? borrowed ?? snapshotJsonValue(source) : source
   if (snapshot === undefined) {
     throw new Error(`seed event at index ${index} is not losslessly JSON-serializable`)
   }
@@ -369,7 +372,7 @@ export function validateSeedEvent(source: SessionEvent, index: number, mode: Ses
   if (snapshot.seq !== index) {
     throw new Error(`seed event at index ${index} has seq ${snapshot.seq} (expected ${index}); seed must be contiguous from 0`)
   }
-  return snapshot
+  return mode === 'snapshot' && borrowed === undefined ? freezeSessionEvent(snapshot) : snapshot
 }
 
 /**
@@ -402,8 +405,7 @@ export function acceptSeedEvents(
   log: SessionEvent[],
 ): void {
   for (const [index, source] of seed.entries()) {
-    const snapshot = validateSeedEvent(source, index, mode)
-    log.push(mode === 'snapshot' ? deepFreeze(snapshot) : snapshot)
+    log.push(validateSeedEvent(source, index, mode))
   }
 }
 

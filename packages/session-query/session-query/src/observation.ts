@@ -72,8 +72,8 @@ interface PreparedEntry {
   readonly revision: SessionPersistenceRevision
   /** Read-only data opened from the stored log; projection state for this entry is keyed by it. */
   readonly data: ReadonlySessionData
-  /** Immutable balanced log (stored events plus in-memory interrupted-turn closers). */
-  readonly events: readonly SessionEvent[]
+  /** Full immutable prefix, materialized only for legacy consumers. */
+  events?: readonly SessionEvent[]
   /** Active observation leases; a pinned entry (`refs > 0`) is never evicted. */
   refs: number
 }
@@ -148,8 +148,6 @@ export class SessionObservationReader {
           persistenceIdentity: persistence.identity,
           revision: snapshot.revision,
           data,
-          // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-          events: data.snapshotEvents(),
           refs: 0,
         }
         this.store(sessionId, entry)
@@ -269,8 +267,12 @@ export class SessionObservationReader {
         inheritedEventCount: entry.data.inheritedEventCount,
         persistedEventCount: entry.persistedEventCount,
         // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-        events: entry.events,
-        cursor: entry.events.at(-1)?.seq ?? -1,
+        get events() {
+          // oxlint-disable-next-line typescript/no-deprecated -- Legacy synchronous observation access.
+          entry.events ??= entry.data.snapshotEvents()
+          return entry.events
+        },
+        cursor: entry.data.seq === 0 ? -1 : SessionSeq(entry.data.seq - 1),
         revision: entry.revision,
         ...projections === undefined ? {} : { projections },
         data: entry.data,

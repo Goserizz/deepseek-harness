@@ -132,8 +132,8 @@ export interface Session {
 
   /**
    * Append one typed event to the log and synchronously notify observers via
-   * the store-owned, module-private publication hooks. The hot path never blocks
-   * on I/O — persistence plugins buffer asynchronously. Once the event enters
+   * the store-owned, module-private publication hooks. Persistence plugins own
+   * durable writes. Checking historical references can read storage. Once the event enters
    * the log, the append is committed: observer failures are logged and
    * contained per listener, so they do not change the return value or prevent
    * later listeners from observing the same accepted event.
@@ -212,10 +212,10 @@ export interface Session {
    * {@link deriveEventMessage}, with logged message projections applied
    * without changing node membership or message identity.
    *
-   * CACHED: pure tail growth costs O(new nodes); a replacement or message projection
-   * ({@link SessionSurface.contentGeneration}) rebuilds. The returned array is
-   * a fresh snapshot per call (later appends never grow an array a caller
-   * already holds); the `Message` objects in it are SHARED and **deep-frozen**.
+   * Each call returns a fresh array over the current surface. A message held
+   * by a caller is reused until a replacement or projection changes
+   * {@link SessionSurface.contentGeneration}. Reading evicted payloads can
+   * synchronously access storage.
    * Unchanged content reuses frozen event data; projected blocks are frozen
    * derived copies. Consumers cannot mutate the log through either form.
    * @returns a fresh array of the shared, frozen derived history.

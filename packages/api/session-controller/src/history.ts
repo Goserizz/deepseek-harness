@@ -121,49 +121,73 @@ export function rejectNotFound(address: SessionAddress): never {
 }
 
 /**
+ * Visit newest-first windows of the selected log without copying its full prefix.
+ * @param data - read-only view retained by the caller.
+ * @param start - inclusive lower bound.
+ * @param end - exclusive upper bound captured by the caller.
+ * @param signal - cancel between reads.
+ * @returns chronological batches in reverse batch order.
+ */
+export async function* historyWindows(
+  data: SessionObservation['data'], start: number, end: number, signal?: AbortSignal,
+): AsyncGenerator<readonly SessionEvent[]> {
+  for (let stop = end; stop > start;) {
+    signal?.throwIfAborted()
+    const first = Math.max(start, stop - 128)
+    const events = await data.readEvents(SessionLogOffset(first), SessionLogOffset(stop))
+    signal?.throwIfAborted()
+    yield events
+    stop = first
+  }
+}
+
+/**
  * Cut one message-aligned backwards page from a contiguous event prefix.
- * @param events - contiguous events starting at seq 0.
+ * @param data - read-only view retained by the caller.
  * @param beforeSeq - exclusive upper offset of an older page.
  * @param maxMessages - message budget.
  * @param throughSeq - inclusive log cut.
  * @param turnWindow - optional turn-boundary stop rule.
+ * @param signal - cancel between reads.
  * @returns the page events and whether older events remain.
  */
-export function paginate(
-  events: readonly SessionEvent[],
+export async function paginate(
+  data: SessionObservation['data'],
   beforeSeq: SessionLogOffsetType | undefined,
   maxMessages: number,
   throughSeq: SessionSeqCursor,
   turnWindow?: SessionPageRequest['turnWindow'],
-): { readonly events: SessionEvent[]; readonly hasMore: boolean } {
+  signal?: AbortSignal,
+): Promise<{ readonly events: readonly SessionEvent[]; readonly hasMore: boolean }> {
   const end = SessionLogOffset(Math.min(throughSeq + 1, beforeSeq ?? throughSeq + 1))
+  signal?.throwIfAborted()
+  if (end === 0) return { events: [], hasMore: false }
   let count = 0
   let turns = 0
   let cut = SessionLogOffset(0)
-  for (let index = end - 1; index >= 0; index--) {
-    const event = events[index] as SessionEvent
-    if (turnWindow !== undefined && event.type === 'turn/start') {
-      turns++
-      if (count >= turnWindow.minMessages && turns >= turnWindow.minTurns) {
-        cut = SessionLogOffset(index)
-        break
+  search: for await (const events of historyWindows(data, 0, end, signal)) {
+    for (let index = events.length - 1; index >= 0; index--) {
+      const event = events[index] as SessionEvent
+      if (turnWindow !== undefined && event.type === 'turn/start') {
+        turns++
+        if (count >= turnWindow.minMessages && turns >= turnWindow.minTurns) {
+          cut = SessionLogOffset(event.seq)
+          break search
+        }
       }
-    }
-    if (!MESSAGE_TYPES.has(event.type) || !isAppendSurfaceEvent(event)) continue
-    count++
-    const sources = event.sourceEventSeqs
-    let groupStart = event.seq
-    if (sources !== undefined) {
-      for (const source of sources) {
-        if (source < groupStart) groupStart = source
+      if (!MESSAGE_TYPES.has(event.type) || !isAppendSurfaceEvent(event)) continue
+      if (++count >= maxMessages) {
+        let groupStart = event.seq
+        for (const seq of event.sourceEventSeqs ?? []) if (seq < groupStart) groupStart = seq
+        cut = SessionLogOffset(groupStart)
+        break search
       }
-    }
-    if (count >= maxMessages) {
-      cut = SessionLogOffset(groupStart)
-      break
     }
   }
-  return { events: events.slice(cut, end), hasMore: cut > 0 }
+  signal?.throwIfAborted()
+  const events = await data.readEvents(cut, end)
+  signal?.throwIfAborted()
+  return { events, hasMore: cut > 0 }
 }
 
 /**

@@ -16,7 +16,13 @@ import type { Session } from './session.ts'
 import type { SessionStore } from './store.ts'
 import { validateSessionEventData, validateSurfaceMetadata } from './surface.ts'
 import { assertMessageEventShape } from './validation.ts'
+import { isImmutableSessionEvent } from './event-data.ts'
 
+export {
+  bindSessionEventStorage, freezeInlineSessionEvent, freezeSessionEvent,
+  isImmutableSessionEvent, releaseSessionEventData, withSessionEventData,
+} from './event-data.ts'
+export type { ProjectionStorageOwner, SessionEventDataReader, StoreProjection } from './event-data.ts'
 export { buildForkSeed } from './fork.ts'
 export { SessionForkError } from './fork-error.ts'
 export type { SessionForkErrorCode } from './fork-error.ts'
@@ -100,12 +106,12 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
  * @throws when event-local surface metadata, request-header fields, or message invariants are invalid; history relations are not checked.
  */
 export function adoptSessionEvent<T extends SessionEvent>(event: T): T {
-  validateSessionEventData(event, `session event at seq ${event.seq}`)
+  const subject = `session event at seq ${event.seq}`
+  const payload = { type: event.type, data: event.data }
+  validateSessionEventData(payload, subject)
   validateSurfaceMetadata(event)
-  assertMessageEventShape(
-    event,
-    `session event at seq ${event.seq}`,
-  )
+  assertMessageEventShape(payload, subject)
+  if (isImmutableSessionEvent(event)) return event
   switch (event.type) {
     case 'user/message':
       deepFreeze(event.data)

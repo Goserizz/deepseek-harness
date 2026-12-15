@@ -4,8 +4,7 @@
  */
 
 import { HarnessError } from '@deepseek-ai/dsh-error'
-import { deepFreeze } from '@deepseek-ai/dsh-util-values'
-import { needsInheritedSeedMarker, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
+import { freezeSessionEvent, needsInheritedSeedMarker, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { CheckSessionLogResult, SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import { SESSION_DATA_READONLY, SESSION_DATA_SERVICE_UNAVAILABLE } from './data.ts'
 import type {
@@ -229,5 +228,5 @@ export function appendInheritedSeedMarker(log: CheckSessionLogResult): void {
     time: Date.now(),
     data: { inherited: true },
   }
-  log.events.push(deepFreeze(marker))
+  log.events.push(freezeSessionEvent(marker))
 }
