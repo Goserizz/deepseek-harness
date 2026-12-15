@@ -1,5 +1,5 @@
 ---
-description: "面向组合与维护者的持久化 SessionData 服务说明，用于创建、打开、fork 或调试由已挂载会话持久化后端存储的内存 Session 日志。"
+description: "面向组合与维护者的持久化 SessionData 服务说明，用于创建、打开、fork 或调试由已挂载会话持久化后端存储的 Session 日志。"
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`dsh-session-data-persisted` 让 agent（智能体）创建新 Session、以写入方式恢复已存储 Session、以快照方式读取已存储 Session，并以完整继承日志启动 fork 子会话。每个打开的 Session 都把事件保留在内存中，由已挂载的会话持久化后端存储。没有后端时，创建的 Session 仅留在内存中，每次打开都报告 `SessionPersistenceNotFoundError`。每个创建或恢复 agent 的组合都应选择本包；随产品交付的 base 与 SDK bundle 会挂载它。主要代价是每个打开的 Session 在内存中持有一份完整日志。
+`dsh-session-data-persisted` 让 agent（智能体）创建新 Session、以写入方式恢复已存储 Session、以快照方式读取已存储 Session，并以完整继承日志启动 fork 子会话。每个打开的 Session 都在内存中保留事件信封。后端可按需提供载荷。没有后端时，创建的 Session 仅留在内存中，每次打开都报告 `SessionPersistenceNotFoundError`。每个创建或恢复 agent 的组合都应选择本包；随产品交付的 base 与 SDK bundle 会挂载它。
 
 ## 目录
 
@@ -84,7 +84,7 @@ kind: "package-reference"
 | 文件 | 职责 |
 |---|---|
 | [`src/index.ts`](src/index.ts) | 插件入口：`PersistedSessionDataService`、创建与两种打开模式 |
-| [`src/data.ts`](src/data.ts) | `ReadonlyPersistedSessionData` 及其可写子类 `PersistedSessionData`：内存日志，支持 fork，带一个可选的自有写句柄，按序 flush 与 close |
+| [`src/data.ts`](src/data.ts) | `ReadonlyPersistedSessionData` 及其可写子类 `PersistedSessionData`：保留事件信封，支持 fork，带一个可选的自有写句柄，按序 flush 与 close |
 
 </details>
 
@@ -119,7 +119,7 @@ kind: "package-reference"
 这些限制说明本服务尚未负责的内容。它们是当前包约束，不是任务积压。
 
 - **实时事件经由后端而非数据到达存储**——Session 进入 Store 后，持久化后端的 `session/event` 监听器存储每个已提交事件；`flush()` 只写入该时刻之前追加的事件。
-- **每个打开的 Session 在内存中持有完整日志**——两种打开模式都在返回前读取整个已存储日志。
+- **两种打开模式均读取整个日志**——常驻内存随事件信封数量增加。读取载荷时可能需要同步访问存储。
 - **仅内存数据无法再次打开**——没有后端时，即使是本服务创建的 Session，`open` 也报告 `SessionPersistenceNotFoundError`。
 
 <a id="dev-note"></a>

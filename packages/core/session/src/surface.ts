@@ -138,8 +138,8 @@ export function deriveEventMessage(
     case 'system/message':
     case 'developer/message':
     case 'assistant/message': {
-      if (event.data.message.content.length === 0) return null
-      return event.data.message
+      const { message } = event.data
+      return message.content.length === 0 ? null : message
     }
     case 'tool/result': {
       return event.data.message
@@ -167,8 +167,9 @@ export function validateSessionEventData(
   event: Pick<SessionEvent, 'type' | 'data'>,
   subject: string,
 ): void {
+  if (!SURFACE_EVENT_TYPES.has(event.type) && event.type !== 'request/header') return
   const data: unknown = event.data
-  if (SURFACE_EVENT_TYPES.has(event.type) && isRecord(data)) {
+  if (event.type !== 'request/header' && isRecord(data)) {
     const message = event.type === 'user/message' ? data : data['message']
     if (isRecord(message)) {
       if ((event.type === 'developer/message') !== (message['role'] === 'developer')) {

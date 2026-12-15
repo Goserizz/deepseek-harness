@@ -28,9 +28,11 @@ function sectionsOf(message: UserMessage): readonly ContextSnapshotSection[] | u
 }
 
 /** Committed events from the newest backward; the restore scans stop at the first match. */
-function eventsNewestFirst(session: Session): readonly SessionEvent[] {
-  // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-  return session.snapshotEvents().toReversed()
+function* eventsNewestFirst(session: Session): Iterable<SessionEvent> {
+  // oxlint-disable-next-line typescript/no-deprecated -- The restore scan reads immutable event envelopes.
+  const events = session.snapshotEvents()
+  // oxlint-disable-next-line typescript/no-non-null-assertion -- the snapshot contains every committed index.
+  for (let index = events.length - 1; index >= 0; index--) yield events[index]!
 }
 
 /** Tracks the last retained runtime-context snapshot without owning its commit. */
@@ -46,10 +48,12 @@ export class RuntimeContextProjection {
   constructor(ctx: Context, session: Session) {
     const surface = new Set(session.surface.nodes)
     for (const event of eventsNewestFirst(session)) {
-      if (event.type !== 'user/message' || !isOwned(event.data)) continue
+      if (event.type !== 'user/message') continue
+      const message = event.data
+      if (!isOwned(message)) continue
       this.retained ??= null
       if (surface.has(event.seq)) {
-        this.retained = { seq: event.seq, sections: sectionsOf(event.data) }
+        this.retained = { seq: event.seq, sections: sectionsOf(message) }
         break
       }
     }
