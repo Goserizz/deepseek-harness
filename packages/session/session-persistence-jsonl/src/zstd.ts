@@ -45,20 +45,20 @@ export interface ZstdFrameScan {
  * @param maxFrames - optional complete-frame limit for metadata-only readers.
  * @returns complete frame ranges and an optional incomplete-final-frame start.
  */
-export function scanZstdFrames(buffer: Buffer, maxFrames = Number.POSITIVE_INFINITY): ZstdFrameScan {
+export function scanZstdFrames(buffer: Pick<Buffer, 'length' | 'readUIntLE'>, maxFrames = Number.POSITIVE_INFINITY): ZstdFrameScan {
   const frames: ZstdFrameRange[] = []
   let offset = 0
 
   while (offset < buffer.length) {
     const start = offset
     if (buffer.length - offset < 4) return { frames, tornStart: start }
-    if (buffer.readUInt32LE(offset) !== ZSTD_MAGIC) {
+    if (buffer.readUIntLE(offset, 4) !== ZSTD_MAGIC) {
       throw new Error(`corrupt Zstandard session log: invalid frame magic at byte ${offset}`)
     }
     offset += 4
 
     if (offset === buffer.length) return { frames, tornStart: start }
-    const descriptor = buffer.readUInt8(offset)
+    const descriptor = buffer.readUIntLE(offset, 1)
     offset += 1
     if ((descriptor & 0x18) !== 0) {
       throw new Error(`corrupt Zstandard session log: reserved frame-header bit at byte ${offset - 1}`)

@@ -3,14 +3,14 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/session/session-data-persisted/README.md
 /:
-  en: 440f87f001154526
-  zh: 52b45e74509ad290
+  en: 4ac6217cfe82255c
+  zh: ba15de94e2e32656
 /deepseek-ai-dsh-session-data-persisted:
   en: 5dcd96e172acb5b8
   zh: f4d3b09cd7f68405
 /deepseek-ai-dsh-session-data-persisted/summary:
-  en: 327fc1fafcd9b909
-  zh: 64026de6e2a0aef0
+  en: f5a5489c392e8b66
+  zh: 3aa605543feea108
 /deepseek-ai-dsh-session-data-persisted/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
@@ -39,8 +39,8 @@
   en: dba7c19443a0a730
   zh: aa1761d5fa747975
 /deepseek-ai-dsh-session-data-persisted/understand-the-implementation/source-map:
-  en: 896ff685ed0ca194
-  zh: 82c88a8a1aedf646
+  en: 5de440c54b3c241a
+  zh: d1f69bcd93ae6ca2
 /deepseek-ai-dsh-session-data-persisted/further-exploration:
   en: 255490e97ae6c822
   zh: 3f5b4aa45237f66c
@@ -51,8 +51,8 @@
   en: 0a6e648ee00cf63c
   zh: 96d51f5d98c60f84
 /deepseek-ai-dsh-session-data-persisted/known-limitations-and-deferred-work:
-  en: 764e07627ced419b
-  zh: bef77a07bed93b9b
+  en: 2927187986fd6e87
+  zh: 0097240a6cf1aca5
 /deepseek-ai-dsh-session-data-persisted/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 3bb0c20c93f16f98

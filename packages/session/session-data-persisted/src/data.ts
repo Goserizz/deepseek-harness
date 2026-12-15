@@ -1,6 +1,6 @@
 /**
- * Persisted Session data: every event stays in memory; writable data stores
- * them through its persistence write handle when it owns one.
+ * Persisted Session data retains immutable envelopes. The persistence backend
+ * may serve their payloads from storage even after the write handle closes.
  * @module @deepseek-ai/dsh-session-data-persisted/data
  */
 

@@ -44,18 +44,17 @@ export class WebController {
         throw error
       })
     validateObservationAddress(request.address, observation)
-    let opening: SessionFollowFrame = {
+    // Capture the stream baseline before a page read can yield to new events.
+    const assistant = assistantListener?.snapshot()
+    const opening: SessionFollowFrame = {
       type: 'snapshot',
       header: { ...observation.header },
       projections: projections(observation),
-      ...history(observation, spec),
+      ...assistant === undefined ? {} : { assistantStream: assistant.baseline },
+      ...await history(observation, spec, signal),
     }
     listener.setCursor(opening.cursor)
-    if (assistantListener !== undefined) {
-      const { baseline: assistantStream, ordinal } = assistantListener.snapshot()
-      opening = { ...opening, assistantStream }
-      assistantListener.setOrdinalCut(ordinal)
-    }
+    if (assistant !== undefined) assistantListener?.setOrdinalCut(assistant.ordinal)
     // Increments come from the queue, so the opening ends this lease in every branch;
     // activation continues on its own retained lease. Promotion starts before the opening is
     // delivered, so a consumer that stops after the snapshot still gets the activation it asked for.
