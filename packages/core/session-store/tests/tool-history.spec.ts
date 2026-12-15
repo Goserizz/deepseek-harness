@@ -5,7 +5,7 @@ import { fixtureRestored, fixtureSession } from './fixtures.ts'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { createDeveloperMessage, projectToolUpdates } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, ToolHistory, ToolSchema } from '@deepseek-ai/dsh-llm'
-import { type SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
+import { releaseSessionEventData, type SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session as SessionInterface, SessionEvent } from '@deepseek-ai/dsh-session'
 import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SessionStore, { Session } from '@deepseek-ai/dsh-session-store'
@@ -216,6 +216,29 @@ describe('Session.toolHistory', () => {
     session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
     expect(session.toolHistory()).toBe(history)
     expect(toolHistoryState(session)).toBe(state)
+  })
+
+  it('resolves a superseded schema through the released header when an update needs it', async () => {
+    const ctx = await memoryContext()
+    const session = await opened(ctx, [search, fetch])
+    const original = headerEvent(session, SessionSeq(2))
+    const data = original.data
+    const before = toolHistoryState(session)
+    let reads = 0
+    releaseSessionEventData(original, () => {
+      reads++
+      return data
+    })
+    header(session, [search, fetchV2])
+    const changed = toolHistoryState(session)
+    expect(changed.pool.length).toBe(3)
+    expect(reads).toBe(0)
+    const added = update(session, [add('fetch')], original.seq)
+    const validated = reads
+    expect(session.toolHistory()).toEqual({ tools: [search, fetchV2], updates: [{ messageId: added.id, additions: [fetch] }] })
+    expect(reads).toBe(validated + 1)
+    expect(JSON.parse(JSON.stringify(before))).toEqual(before)
+    expect(JSON.parse(JSON.stringify(changed))).toEqual(changed)
   })
 
   it('records an update for every developer message, including ones that add nothing', async () => {

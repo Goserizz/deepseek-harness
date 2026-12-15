@@ -110,13 +110,13 @@ export function detached(data: SessionData): SessionInterface {
 
 ### 校验日志
 
-`validateSessionLog(header, events?, inheritedEventCount?, eventState?, projections?)` 在不构造 Session 的前提下，以与构造相同的两阶段顺序和相同错误运行全部检查。无 `eventState` 时，它检查在验证前复制的借入 seed；指定 `detached` 或 `shared-frozen` 时，它就地校验并深度冻结接纳的头部，事件不再复制。Session 身份取自 `header.id`，且不会追加内存继承标记。`dsh-session` 的 `checkSessionLog` 运行头部、事件信封、序号与继承切点检查；surface 重放在构造 Session 或 `validateSessionLog` 时独立执行，因此含多处无效点的日志可能报告与逐事件交错检查不同的首个错误。
+`validateSessionLog(header, events?, inheritedEventCount?, eventState?, projections?)` 在不构造 Session 的前提下，以与构造相同的两阶段顺序和相同错误运行全部检查。无 `eventState` 时，它检查在验证前复制的借入 seed；指定 `detached` 或 `shared-frozen` 时，它就地校验并深度冻结接纳的头部，事件不再复制。Session 身份取自 `header.id`，且不会追加内存继承标记。对于已经通过 `checkSessionLog` 检查的日志，`validateSessionSurface(checked, projections?)` 只运行 surface 重放。`dsh-session` 的 `checkSessionLog` 运行头部、事件信封、序号与继承切点检查；surface 重放在构造 Session 或 `validateSessionLog` 时独立执行，因此含多处无效点的日志可能报告与逐事件交错检查不同的首个错误。
 
 <a id="append-and-derive"></a>
 
 ### 追加与派生
 
-`session.append(type, data, opts?)` 提交一个类型化事件。它在读取载荷字段前拒绝只读实例，为有效 JSON 创建快照并冻结，再次检查写入权限后提交并通知观察者。`session.deriveMessages()` 把日志投影为模型看到的 `Message[]`，采用增量且有缓存的方式：
+`session.append(type, data, opts?)` 提交一个类型化事件。它在读取载荷字段前拒绝只读实例，为有效 JSON 创建快照并冻结，再次检查写入权限后提交并通知观察者。`session.deriveMessages()` 返回模型看到的 `Message[]`。
 
 ```text
 session.append('user/message', { role: 'user', content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } },
@@ -195,7 +195,7 @@ session.deriveMessages()         // the derived model history
 
 ### 派生历史
 
-`deriveMessages()` 缓存深度冻结的派生消息，每次调用返回新数组。插件拥有的投影修改派生内容，不修改记录的消息。替换和投影决策使缓存失效。每个事件派生出的消息由 `@deepseek-ai/dsh-session` 的 [`deriveEventMessage`](../session/README.zh.md#derived-history) 定义。
+`deriveMessages()` 遍历当前 surface，每次调用返回新数组。只要调用方仍持有冻结的消息或工具历史快照，就可通过弱引用复用它们。历史工具定义从相应的原始请求头解析。存储提供方也可保存投影后的消息。访问这些值时可能同步读取存储。插件拥有的投影修改派生内容，不修改记录的消息。替换和投影决策使缓存失效。每个事件派生出的消息由 `@deepseek-ai/dsh-session` 的 [`deriveEventMessage`](../session/README.zh.md#derived-history) 定义。
 
 `surface.systemNodes` 按 surface 顺序提供当前系统节点序号及其日志内容数组是否为空。每次读取都会扫描当前 surface 节点，因此该列表反映实际被替换的位置；替换范围外的引用不会移除节点。
 

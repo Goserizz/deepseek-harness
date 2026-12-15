@@ -119,6 +119,8 @@ surface 事件（`system/message`、`developer/message`、`user/message`、`assi
 
 追加、seed/restore 与事件 adoption/snapshot 会拒绝任何 `header.system` 及恰好为空的可选请求头字段（`tools: []`、`adapterDefaults: {}`），而不规范化输入。工具结果的 `data.error` 仅在一等消息的 `isError === true` 时允许存在；失败标识仍是可选的。Adoption 校验事件局部元数据，但不校验所引用的历史或替换端点是否属于 surface。
 
+存储提供方可用 `freezeInlineSessionEvent()` 将解码后的小记录直接保留在内存，也可通过 `withSessionEventData()` 提供不可变载荷。写入方可以跨越 await 借用 `isImmutableSessionEvent()` 识别出的原始信封。对于由 `freezeSessionEvent()` 创建的实时事件，只能在独立副本可读后调用 `releaseSessionEventData()`。同步读取器必须在事件的整个生命周期内提供等价且深度冻结的数据，包括句柄关闭后。fork 与已持有的快照各自保留其事件信封。
+
 `checkSessionLog` 只校验事件信封、序号与继承切点。surface 重放是独立步骤：Session 构造时把已接受的事件经 surface 校验器重放，Session 存储的 [`validateSessionLog`](../session-store/README.zh.md#validate-a-log) 则不构造 Session 就对完整日志运行这两项检查。
 
 `buildSessionHeader(id, meta?)` 根据调用方提供的 `SessionHeaderMeta` 字段构建当前格式头部；`SessionDataService.create(id, meta)` 在内部调用它，直接调用方只在持久化写入、导入或需要完整显式头部时使用。`createdAt` 缺省为当前时间，`isSeeded` 缺省为 false；结果既不校验也不冻结。`needsInheritedSeedMarker(header, events, inheritedEventCount)` 报告带 seed 的日志在切点处是否缺少 `session/end-seed { inherited: true }`，这正是 Session 构造为借入 seed 追加该标记的条件；更早的祖先标记不算。
@@ -165,7 +167,7 @@ surface 事件（`system/message`、`developer/message`、`user/message`、`assi
 
 ### 设计理念
 
-本包包含 Session 日志的所有写入方与读取方共用的定义，不包含任何拥有日志的对象。每个函数都以参数形式接收它要处理的事件或头部；`ToolCallRecovery` 是唯一带可变状态的类，它保存的是待处理的工具请求，而不是事件。本包在运行时和类型位置上都不导入 Session 存储，因此使用这些定义的消费方不会加载存储的实现。
+本包包含 Session 日志的所有写入方与读取方共用的定义，不包含任何拥有日志的对象。每个事件持有自己的载荷读取器。`ToolCallRecovery` 只保留待处理的工具请求、最新序号和时间戳。本包在运行时和类型位置上都不导入 Session 存储，因此使用这些定义的消费方不会加载存储的实现。
 
 每个完成结算的模型尝试都会提交一个事件：`assistant/message` 携带组装后的模型可见 message 及其紧凑带时间 stream，`assistant/attempt` 则保留失败、重试、取消或 stream error attempt，且不添加模型历史。如果进程在 settlement 前硬中断，则不会留下持久 attempt stream。
 
@@ -193,7 +195,7 @@ surface 事件（`system/message`、`developer/message`、`user/message`、`assi
 
 ### 共享恢复逻辑
 
-`ToolCallRecovery` 从已提交事件中跟踪尚无结果的请求，不保留事件历史。AgentLoop 观察实时步骤；崩溃恢复与 fork 种子构造通过 `openTurnClosers` 回放各自的前缀。实时失败与崩溃恢复默认使用中断结果文案；fork 构造传入 fork 原因，以选择其专用的重试指引。调用方在关闭步骤之前追加恢复结果（[参考](../agent-loop/README.zh.md)）。
+`ToolCallRecovery` 从已提交事件中跟踪尚无结果的请求，不保留事件历史。AgentLoop 观察实时步骤；崩溃恢复与 fork 种子构造通过 `openTurnClosers` 只回放末尾尚未关闭的轮次。实时失败与崩溃恢复默认使用中断结果文案；fork 构造传入 fork 原因，以选择其专用的重试指引。调用方在关闭步骤之前追加恢复结果（[参考](../agent-loop/README.zh.md)）。
 
 </details>
 

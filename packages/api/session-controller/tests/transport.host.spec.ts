@@ -251,11 +251,13 @@ describe('Session history and Web follow', () => {
       source: 'live',
       header: attached.header,
       events: attached.snapshotEvents(),
-      cursor: attached.seq - 1,
-      projections: { asOfSeq: attached.seq - 1, values: {} },
+      data: attached.readonlyView(),
+      inheritedEventCount: attached.inheritedEventCount,
+      cursor: SessionSeq(attached.seq - 1),
+      projections: { asOfSeq: SessionSeq(attached.seq - 1), values: {}, meta: {} },
       retain: vi.fn(),
       [Symbol.dispose]: vi.fn(),
-    } as unknown as SessionObservation)
+    })
     await expect(opening).resolves.toMatchObject({
       done: false,
       value: {
@@ -483,18 +485,20 @@ describe('Session history and Web follow', () => {
     const ctx = new Context()
     await ctx.plugin(SessionStore)
     const sessionId = brandString<SessionId>('promotion-failure')
-    const meta = { version: SESSION_FORMAT_VERSION, id: sessionId, createdAt: 1, cwd: '/workspace' }
+    const meta: SessionHeader = { version: SESSION_FORMAT_VERSION, id: sessionId, createdAt: 1, cwd: '/workspace', isSeeded: false }
     const disposePromotion = vi.fn()
-    const promotion = {
+    const promotion: SessionObservation = {
       source: 'prepared', header: meta, events: [], cursor: -1,
-      projections: { asOfSeq: -1, values: {} },
+      ...observationData(meta),
+      inheritedEventCount: SessionLogOffset(0),
+      projections: { asOfSeq: -1, values: {}, meta: {} },
       retain: vi.fn(), [Symbol.dispose]: disposePromotion,
-    } as unknown as SessionObservation
-    const source = {
+    }
+    const source: SessionObservation = {
       ...promotion,
       retain: () => promotion,
       [Symbol.dispose]: vi.fn(),
-    } as SessionObservation
+    }
     ctx.provide('sessionQuery', {
       observeSession: () => Promise.resolve(source),
     } as never)

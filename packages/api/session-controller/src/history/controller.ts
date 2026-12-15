@@ -6,7 +6,7 @@ import type { SessionId, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import {
-  DEFAULT_MAX_MESSAGES, paginate, pageRecords, entryFor, addressId,
+  DEFAULT_MAX_MESSAGES, historyWindows, paginate, pageRecords, entryFor, addressId,
   validateHistoryWindow, validateAddress, rejectNotFound,
 } from '../history.ts'
 import { EventListener, ProjectionListener } from './listener.ts'
@@ -40,7 +40,7 @@ export class HistoryController {
     try {
       return await this.usingObservation({ sessionId: addressId(request.address), projection: request.address.kind === 'subagent' }, signal, (observation) => {
         validateObservationAddress(request.address, observation)
-        return history(observation, spec)
+        return history(observation, spec, signal)
       })
     } catch (error: unknown) {
       if (remoteErrorOf(error)?.code === 'session/not-found') rejectNotFound(request.address)
@@ -128,18 +128,18 @@ export class HistoryController {
   async assistantOutput(
     sessionId: SessionId, afterSeq: number, throughSeq: number, maxMessages: number, signal: AbortSignal,
   ): Promise<SessionWaitOutput> {
-    return this.usingObservation({ sessionId, projection: false }, signal, (observation) => {
+    return this.usingObservation({ sessionId, projection: false }, signal, async (observation) => {
       if (throughSeq > observation.cursor) {
         throw new RemoteError('gateway/internal', 'Session history no longer covers the wait cursor', {})
       }
       const records: SessionHistoryRecord[] = []
-      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-      const events = observation.events
-      for (let index = throughSeq; index > afterSeq; index--) {
-        const event = events[index] as SessionEvent
-        if (event.type !== 'assistant/message' || !isAppendSurfaceEvent(event)) continue
-        if (records.length === maxMessages) return { records, truncated: true }
-        records.push(entryFor(event))
+      for await (const events of historyWindows(observation.data, afterSeq + 1, throughSeq + 1, signal)) {
+        for (let index = events.length - 1; index >= 0; index--) {
+          const event = events[index] as SessionEvent
+          if (event.type !== 'assistant/message' || !isAppendSurfaceEvent(event)) continue
+          if (records.length === maxMessages) return { records, truncated: true }
+          records.push(entryFor(event))
+        }
       }
       return { records, truncated: false }
     })
@@ -211,21 +211,26 @@ export function validateObservationAddress(address: SessionAddress, observation:
  * Convert a borrowed observation to one page without acquiring or retaining it.
  * @param observation - exact read cut owned by the caller.
  * @param request - validated page window and optional inclusive cut.
+ * @param signal - cancellation during page reads.
  * @returns a chronological page at the requested cut.
  */
-export function history(observation: SessionObservation, request: Omit<SessionPageRequest, 'address'> & { readonly maxMessages: number }): SessionEventsPage {
+export async function history(
+  observation: SessionObservation,
+  request: Omit<SessionPageRequest, 'address'> & { readonly maxMessages: number },
+  signal: AbortSignal,
+): Promise<SessionEventsPage> {
   const cursor = request.throughSeq === undefined ? observation.cursor
     : request.throughSeq === -1 ? -1 : SessionSeq(request.throughSeq)
   if (cursor > observation.cursor) {
     throw new RemoteError('gateway/bad-request', `session history cut ${String(cursor)} exceeds ${String(observation.cursor)}`, {})
   }
-  const page = paginate(
-    // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-    observation.events,
+  const page = await paginate(
+    observation.data,
     request.beforeSeq === undefined ? undefined : SessionLogOffset(request.beforeSeq),
     request.maxMessages,
     cursor,
     request.turnWindow,
+    signal,
   )
   return { cursor, records: pageRecords(page.events), hasMore: page.hasMore }
 }

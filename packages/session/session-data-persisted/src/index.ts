@@ -1,6 +1,6 @@
 /**
- * Persisted SessionData service (`ctx.sessionData`): Session events stay in
- * memory and are stored through the session persistence backend resolved in
+ * Persisted SessionData service (`ctx.sessionData`): immutable event envelopes
+ * retain the readers of the session persistence backend resolved in
  * the service's domain at each call. Persisted states are read back from the
  * projection cache resolved the same way: a read open seeds the data's state
  * cells from the rows the cache accepts for it, folding each seeded key to the
@@ -13,7 +13,7 @@
  */
 
 import { HarnessError } from '@deepseek-ai/dsh-error'
-import { checkSessionLog, interruptedTurnClosers, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import { checkSessionLog, freezeSessionEvent, interruptedTurnClosers, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { CheckSessionLogResult, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import { appendInheritedSeedMarker, SESSION_DATA_CORRUPT, SessionDataService } from '@deepseek-ai/dsh-session-data'
 import type {
@@ -23,7 +23,7 @@ import type {
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionAccess, SessionHandle, SessionHandleReadResult } from '@deepseek-ai/dsh-session-persistence'
 import type { CachedSnapshotOptions } from '@deepseek-ai/dsh-session-projection-cache'
-import { validateSessionLog } from '@deepseek-ai/dsh-session-store'
+import { validateSessionSurface } from '@deepseek-ai/dsh-session-store'
 import { ReadonlyPersistedSessionData, PersistedSessionData } from './data.ts'
 
 /**
@@ -43,7 +43,7 @@ export class PersistedSessionDataService extends SessionDataService {
       appendInheritedSeedMarker(log)
       // Storage receives the complete fork log at creation, so it must pass
       // surface replay before any byte is stored.
-      validateSessionLog(log.header, log.events, log.inheritedEventCount, 'shared-frozen', this.ctx.get('sessions')?.messageProjections)
+      validateSessionSurface(log, this.ctx.get('sessions')?.messageProjections)
     }
     const persistence = this.ctx.get('sessionPersistence')
     if (persistence === undefined) return new PersistedSessionData(log, this)
@@ -79,7 +79,7 @@ export class PersistedSessionDataService extends SessionDataService {
       // closers that are validated with the log and stored before the Session exists.
       const read = await handle.read(0, undefined, signal === undefined ? {} : { signal })
       signal?.throwIfAborted()
-      const closers = interruptedTurnClosers(read.events)
+      const closers = interruptedTurnClosers(read.events).map(event => freezeSessionEvent(event))
       const log = checkSessionLog(
         id, structuredClone(handle.header), [...read.events, ...closers], handle.inheritedEventCount, read.eventState,
       )
@@ -109,11 +109,11 @@ export class PersistedSessionDataService extends SessionDataService {
     await handle.close()
     const stored = read.events
     // Closers stay in memory: a reader must not write to the stored log.
-    const events = [...stored, ...interruptedTurnClosers(stored)]
+    const events = [...stored, ...interruptedTurnClosers(stored).map(event => freezeSessionEvent(event))]
     let log: CheckSessionLogResult
     try {
       log = checkSessionLog(id, structuredClone(handle.header), events, handle.inheritedEventCount, read.eventState)
-      validateSessionLog(log.header, log.events, log.inheritedEventCount, read.eventState, this.ctx.get('sessions')?.messageProjections)
+      validateSessionSurface(log, this.ctx.get('sessions')?.messageProjections)
     } catch (error: unknown) {
       throw new HarnessError(error instanceof Error ? error.message : 'unknown error', SESSION_DATA_CORRUPT, { cause: error })
     }

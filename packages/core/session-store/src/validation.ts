@@ -4,7 +4,7 @@
  */
 
 import { checkSessionLog, SessionLogOffset } from '@deepseek-ai/dsh-session'
-import type { SessionEvent, SessionHeader, SessionMessageProjection, SessionSeedEventState, SurfaceTransitionValidator } from '@deepseek-ai/dsh-session'
+import type { CheckSessionLogResult, SessionEvent, SessionHeader, SessionMessageProjection, SessionSeedEventState, SurfaceTransitionValidator } from '@deepseek-ai/dsh-session'
 import { SurfaceManager } from './surface.ts'
 
 /**
@@ -70,6 +70,16 @@ export function validateSessionLog(
   projections: readonly SessionMessageProjection[] = [],
 ): void {
   const checked = checkSessionLog(header.id, header, events, inheritedEventCount, eventState ?? 'snapshot')
+  validateSessionSurface(checked, projections)
+}
+
+/**
+ * Replay an already checked log without decoding each payload for a second structural check.
+ * @param checked - the accepted output of `checkSessionLog`.
+ * @param projections - message interpreters for plugin-owned events.
+ * @throws on the first invalid surface transition.
+ */
+export function validateSessionSurface(checked: CheckSessionLogResult, projections: readonly SessionMessageProjection[] = []): void {
   const log: SessionEvent[] = []
   replaySurfaceEvents(checked.events, log, new SurfaceManager(log, SessionLogOffset(0), projections))
 }

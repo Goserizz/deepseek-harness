@@ -13,6 +13,8 @@ import type { Scoped } from '@deepseek-ai/dsh-scope'
 import { HarnessError } from '@deepseek-ai/dsh-error'
 import type { Message, ToolHistory } from '@deepseek-ai/dsh-llm'
 import {
+  bindSessionEventStorage,
+  freezeSessionEvent,
   needsInheritedSeedMarker,
   SessionLogOffset,
   SessionSeq,
@@ -49,7 +51,7 @@ export { SessionPreparation } from './preparation.ts'
 export type { SessionPreparationOptions } from './preparation.ts'
 export { foldSurface } from './surface.ts'
 export { canonicalHeader, headerEquals } from './request-header.ts'
-export { validateSessionLog } from './validation.ts'
+export { validateSessionLog, validateSessionSurface } from './validation.ts'
 
 type SessionCallback = (...args: unknown[]) => unknown
 
@@ -114,7 +116,7 @@ function isPluginRecordType(type: string): type is PluginRecordType {
  * against the plugin record grammar. A restored Session already holds events
  * whose types are outside `SessionEventMap` when they are marked ignorable;
  * a plugin record is such an event.
- * @param value - the frozen record envelope built by {@link Session}.
+ * @param value - the detached record envelope built by {@link Session}.
  * @throws when the record type is outside the plugin record grammar.
  */
 function assertPluginRecordEvent(value: unknown): asserts value is SessionEvent {
@@ -195,9 +197,9 @@ function snapshotAppend(
 }
 
 /** Construct and validate one live event from detached inputs. */
-function createAppendEvent(snapshot: ReturnType<typeof snapshotAppend>, seq: SessionSeq): SessionEvent {
+function createAppendEvent(snapshot: ReturnType<typeof snapshotAppend>, seq: SessionSeq, owner: WeakRef<SurfaceManager>): SessionEvent {
   const { type, data, surface } = snapshot
-  const event = deepFreeze({ type, seq, time: Date.now(), data, ...surface } as SessionEvent)
+  const event = freezeSessionEvent({ type, seq, time: Date.now(), data, ...surface } as SessionEvent, owner)
   validateSessionEventData(event, `session event "${type}" at seq ${seq}`)
   return event
 }
@@ -220,6 +222,7 @@ export class Session implements SessionInterface {
   private batchPublication: SessionEvent | undefined
   /** Single incremental owner of surface acceptance and projection state. */
   private readonly surfaceManager: SurfaceManager
+  private readonly surfaceOwner: WeakRef<SurfaceManager>
 
   get surface(): SessionSurface {
     return this.surfaceManager
@@ -261,8 +264,11 @@ export class Session implements SessionInterface {
   ) {
     this.data = data
     this.surfaceManager = new SurfaceManager(this.log, SessionLogOffset(0), projections)
+    this.surfaceOwner = new WeakRef(this.surfaceManager)
     // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-    replaySurfaceEvents(data.snapshotEvents(), this.log, this.surfaceManager)
+    const events = data.snapshotEvents()
+    for (const event of events) bindSessionEventStorage(event, this.surfaceOwner)
+    replaySurfaceEvents(events, this.log, this.surfaceManager)
     this.firstLiveSeq = SessionLogOffset(this.log.length)
     this.header = data.header
     const inheritedEventCount = data.inheritedEventCount
@@ -374,7 +380,7 @@ export class Session implements SessionInterface {
     const snapshot = snapshotAppend(type, data, opts[0], `session event "${type}"`)
     // Payload getters can detach the Session while the snapshots are read.
     const entry = this.publicationEntry()
-    const event = createAppendEvent(snapshot, SessionSeq(this.log.length))
+    const event = createAppendEvent(snapshot, SessionSeq(this.log.length), this.surfaceOwner)
     this.commit(event, entry)
     return event
   }
@@ -397,7 +403,7 @@ export class Session implements SessionInterface {
     // Payload getters may append to or detach the Session.
     const entry = this.publicationEntry()
     const startSeq = this.log.length
-    const events = snapshots.map((snapshot, index) => createAppendEvent(snapshot, SessionSeq(startSeq + index)))
+    const events = snapshots.map((snapshot, index) => createAppendEvent(snapshot, SessionSeq(startSeq + index), this.surfaceOwner))
     const acceptSurface = this.surfaceManager.prepareBatch(events)
     if (entry !== undefined) entry.appending = true
     try {
@@ -442,15 +448,15 @@ export class Session implements SessionInterface {
       throw new Error(`plugin record "${type}" carries non-JSON-serializable data`)
     }
     const entry = this.publicationEntry()
-    const record: unknown = deepFreeze({
+    const record: unknown = {
       type,
       seq: SessionSeq(this.log.length),
       time: Date.now(),
       data: dataSnapshot,
       ignorable: true,
-    })
+    }
     assertPluginRecordEvent(record)
-    this.commit(record, entry)
+    this.commit(freezeSessionEvent(record, this.surfaceOwner), entry)
     return record.seq
   }
 
@@ -540,7 +546,7 @@ export class Session implements SessionInterface {
   }
 
   /** Tool history {@link toolHistory} froze last; the same object is not frozen again. */
-  private frozenToolHistory: ToolHistory | undefined
+  private frozenToolHistory: WeakRef<ToolHistory> | undefined
 
   /**
    * Return the capability-independent tool history for request projection.
@@ -559,42 +565,47 @@ export class Session implements SessionInterface {
       throw new HarnessError(`session "${this.id}" has no registered "${toolHistoryStateDefinition.key}" state`, SESSION_STATE_UNREGISTERED)
     }
     const snapshot = snapshotToolHistory(state)
-    if (snapshot !== this.frozenToolHistory) this.frozenToolHistory = deepFreeze(snapshot)
+    if (snapshot !== this.frozenToolHistory?.deref()) this.frozenToolHistory = new WeakRef(deepFreeze(snapshot))
     return snapshot
   }
 
-  /** The derived-message cache: frozen projections, extended per unseen node. */
-  private derived: Message[] = []
-  /** Surface position (nodes projected) the cache has reached. */
-  private derivedNodes = 0
+  /** Shared identities for derived messages still held by a caller or the log. */
+  private derived = new WeakMap<SessionEvent, WeakRef<Message> | null>()
   /** {@link SurfaceManager.contentGeneration} the cache was built under. */
   private derivedGeneration = 0
 
   deriveMessages(): Message[] {
-    const surface = this.surface
-    const nodes = surface.nodes
-    const generation = surface.contentGeneration
+    this.refreshMessageCache()
+    const messages: Message[] = []
+    for (const seq of this.surface.nodes) {
+      // oxlint-disable-next-line typescript/no-non-null-assertion -- surface nodes name committed positions in this log.
+      const message = this.cachedMessage(this.log[seq]!)
+      if (message !== null) messages.push(message)
+    }
+    return messages
+  }
+
+  private refreshMessageCache(): void {
+    const generation = this.surface.contentGeneration
     if (generation !== this.derivedGeneration) {
-      this.derived = []
-      this.derivedNodes = 0
+      this.derived = new WeakMap()
       this.derivedGeneration = generation
     }
-    for (const seq of nodes.slice(this.derivedNodes)) {
-      // Surface sequences are built from this.log — seq is always a valid
-      // index by construction. The non-null assertion expresses that invariant.
-      // oxlint-disable-next-line typescript/no-non-null-assertion
-      const msg = this.deriveEventMessage(this.log[seq]!)
-      // A surface node is one of the five message-producing types, but an
-      // empty-content assistant/message (a max-tokens step that hosts only
-      // usage) derives to null and must not enter the transcript.
-      if (msg) this.derived.push(msg)
-    }
-    this.derivedNodes = nodes.length
-    return [...this.derived]
+  }
+
+  private cachedMessage(event: SessionEvent): Message | null {
+    const ref = this.derived.get(event)
+    if (ref === null) return null
+    const held = ref?.deref()
+    if (held !== undefined) return held
+    const message = this.surfaceManager.deriveEventMessage(event)
+    this.derived.set(event, message === null ? null : new WeakRef(message))
+    return message
   }
 
   deriveEventMessage(event: SessionEvent): Message | null {
-    return this.surfaceManager.deriveEventMessage(event)
+    this.refreshMessageCache()
+    return event === this.log[event.seq] ? this.cachedMessage(event) : this.surfaceManager.deriveEventMessage(event)
   }
 }
 
