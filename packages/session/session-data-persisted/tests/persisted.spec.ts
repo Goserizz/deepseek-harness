@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context, FiberState } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { buildSessionHeader, checkSessionLog, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
+import { buildSessionHeader, checkSessionLog, isImmutableSessionEvent, SessionLogOffset, SessionSeq, withSessionEventData } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import { SESSION_DATA_CORRUPT, SESSION_DATA_READONLY, SESSION_DATA_SERVICE_UNAVAILABLE } from '@deepseek-ai/dsh-session-data'
 import type { SessionStateDefinition } from '@deepseek-ai/dsh-session-data'
@@ -185,6 +185,7 @@ describe('create', () => {
       seed: turn(0), inheritedEventCount: SessionLogOffset(2), parentSource: { sessionId: id('parent'), endSeq: SessionLogOffset(2) }, signal,
     })
     expect(created.snapshotEvents().map(event => event.type)).toEqual(['turn/start', 'turn/end', 'session/end-seed'])
+    expect(created.snapshotEvents().every(isImmutableSessionEvent)).toBe(true)
     expect(create).toHaveBeenCalledExactlyOnceWith(created.header, {
       inheritedEventCount: 2,
       parentSource: { sessionId: 'parent', endSeq: 2, continuation: created.snapshotEvents().slice(2) },
@@ -248,6 +249,7 @@ describe('open for writing', () => {
     expect(opened).toBeInstanceOf(PersistedSessionData)
     expect(handle.appended).toHaveLength(1)
     expect(opened.seq).toBe(1 + handle.appended[0]!.length)
+    expect(handle.appended[0]!.every(isImmutableSessionEvent)).toBe(true)
     await opened.flush()
     expect(handle.appended).toHaveLength(1)
     await opened.close()
@@ -301,6 +303,23 @@ describe('open for writing', () => {
 })
 
 describe('open for reading', () => {
+  it('validates a backed payload once and keeps its reader after closing the handle', async () => {
+    const header = buildSessionHeader(id('backed-read'))
+    const events = turn(0)
+    const read = vi.fn(() => Object.freeze({ turn: 1 }))
+    const backed = withSessionEventData(events[0]!, read)
+    events[0] = backed
+    const handle = stubHandle(header, () => Promise.resolve({ eventState: 'shared-frozen', events }))
+    const { data } = await service({ open: () => Promise.resolve(handle) })
+    const opened = await data.open(header.id, { mode: 'read' })
+    expect(handle.close).toHaveBeenCalledOnce()
+    const snapshot = await opened.readEvents()
+    expect(snapshot[0]).toBe(backed)
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(snapshot[0]!.data).toEqual({ turn: 1 })
+    expect(read).toHaveBeenCalledTimes(2)
+  })
+
   it('releases the read handle and keeps closers in memory', async () => {
     const header = buildSessionHeader(id('cold'))
     const handle = stubHandle(header, () => Promise.resolve({ eventState: 'detached', events: turn(0, false) }))

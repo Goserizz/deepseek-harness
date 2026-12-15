@@ -5,7 +5,9 @@
  * @module @deepseek-ai/dsh-session-store/tool-history
  */
 
+import { createHash } from 'node:crypto'
 import type { MessageId, ToolHistory, ToolSchema } from '@deepseek-ai/dsh-llm'
+import { isImmutableSessionEvent } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionStateDefinition } from '@deepseek-ai/dsh-session-data'
 
@@ -66,61 +68,68 @@ function headerAt(head: HeaderLink | undefined, seq: SessionSeq): HeaderLink | u
   return undefined
 }
 
-/** Content index of one pool array: the JSON text of every definition and the reverse lookup used while interning. */
+/** Keep names and fixed-size digests so the index cannot retain serialized schemas. */
 interface PoolIndex {
-  readonly texts: readonly string[]
-  readonly ids: ReadonlyMap<string, number>
+  readonly names: string[]
+  readonly ids: Map<string, number>
 }
 
-/** Content indexes of pool arrays, built on first use. A cache only: losing it costs time, never behavior. */
 const poolIndexes = new WeakMap<readonly ToolSchema[], PoolIndex>()
 
-/**
- * Get the content index of a pool, deriving it from the definitions when absent.
- * @param pool - a state's pool.
- * @returns the JSON text of each pooled definition and the text-to-index lookup.
- */
+function digest(tool: ToolSchema): string {
+  return createHash('sha256').update(JSON.stringify(tool)).digest('hex')
+}
+
+/** A restored JSON pool has no index. Rebuild it once on the first lookup. */
 function indexOfPool(pool: readonly ToolSchema[]): PoolIndex {
-  let index = poolIndexes.get(pool)
-  if (index === undefined) {
-    const texts = pool.map(tool => JSON.stringify(tool))
-    index = { texts, ids: new Map(texts.map((text, id) => [text, id])) }
-    poolIndexes.set(pool, index)
-  }
+  const cached = poolIndexes.get(pool)
+  if (cached !== undefined) return cached
+  const index: PoolIndex = { names: [], ids: new Map() }
+  pool.forEach((tool, id) => {
+    index.names.push(tool.name)
+    index.ids.set(digest(tool), id)
+  })
+  poolIndexes.set(pool, index)
   return index
 }
 
-/** Result of pooling one header's declared tools. */
-interface InternedTools {
-  readonly pool: readonly ToolSchema[]
-  readonly ids: readonly number[]
-  readonly texts: readonly string[]
+/** Keep a header envelope across reads. Resolve all definitions from it with one decode per snapshot. */
+function toolReader(event: SessionEvent<'request/header'>): (position: number) => () => ToolSchema {
+  let held: WeakRef<readonly ToolSchema[]> | undefined
+  return position => () => {
+    let tools = held?.deref()
+    if (tools === undefined) {
+      // oxlint-disable-next-line typescript/no-non-null-assertion -- the entry was admitted from this immutable array.
+      tools = event.data.header.tools!
+      held = new WeakRef(tools)
+    }
+    // oxlint-disable-next-line typescript/no-non-null-assertion -- the entry was admitted at this position.
+    return tools[position]!
+  }
 }
 
-/**
- * Store definitions that are not in the pool yet and return the pool indexes of the whole list.
- * @param pool - the pool before this header.
- * @param tools - definitions declared by the header, in declaration order.
- * @returns the pool, extended if a definition is new; one index and one JSON text per declared tool.
- */
-function internTools(pool: readonly ToolSchema[], tools: readonly ToolSchema[]): InternedTools {
+/** Extend a JSON pool without resolving the earlier headers' definitions. */
+function internTools(pool: readonly ToolSchema[], event: SessionEvent<'request/header'>, tools: readonly ToolSchema[]) {
   let index = indexOfPool(pool)
   let extended: ToolSchema[] | undefined
-  const texts: string[] = []
-  const ids = tools.map((tool) => {
-    const text = JSON.stringify(tool)
-    texts.push(text)
-    let id = index.ids.get(text)
-    if (id === undefined) {
-      id = (extended ?? pool).length
-      extended ??= [...pool]
-      extended.push(tool)
-      index = { texts: [...index.texts, text], ids: new Map(index.ids).set(text, id) }
+  const reader = isImmutableSessionEvent(event) ? toolReader(event) : undefined
+  const ids = tools.map((tool, position) => {
+    const key = digest(tool)
+    const existing = index.ids.get(key)
+    if (existing !== undefined) return existing
+    if (extended === undefined) {
+      extended = Object.defineProperties([] as ToolSchema[], Object.getOwnPropertyDescriptors<object>(pool))
+      index = { names: [...index.names], ids: new Map(index.ids) }
       poolIndexes.set(extended, index)
     }
+    const id = extended.length
+    if (reader === undefined) extended.push(tool)
+    else Object.defineProperty(extended, id, { enumerable: true, get: reader(position) })
+    index.names.push(tool.name)
+    index.ids.set(key, id)
     return id
   })
-  return { pool: extended ?? pool, ids, texts }
+  return { pool: extended ?? pool, ids }
 }
 
 /**
@@ -176,9 +185,9 @@ function lookupTools(pool: readonly ToolSchema[], ids: readonly number[]): reado
 }
 
 /** Materialized series histories, keyed by the state's `history` object; a cache only, never part of a state. */
-const historyViews = new WeakMap<SeriesHistory, ToolHistory>()
+const historyViews = new WeakMap<SeriesHistory, WeakRef<ToolHistory>>()
 /** Materialized fallback views, keyed by the active index list; a cache only, never part of a state. */
-const fallbackViews = new WeakMap<readonly number[], ToolHistory>()
+const fallbackViews = new WeakMap<readonly number[], WeakRef<ToolHistory>>()
 
 /** Signatures of the two operations below; `ThisType` gives their bodies the state as `this`. */
 type Transition = {
@@ -194,19 +203,19 @@ const transitions = {
    */
   apply(event: SessionEvent<'request/header' | 'developer/message'>): void {
     if (event.type === 'request/header') {
-      const tools = event.data.header.tools ?? []
-      const interned = internTools(this.pool, tools)
+      const data = event.data
+      const tools = data.header.tools ?? []
+      const interned = internTools(this.pool, event, tools)
       this.pool = interned.pool
       this.headers = { seq: event.seq, tools: interned.ids, prev: this.headers }
       // A retained name cannot acquire a different definition without losing
       // prefix reuse; an unchanged restored name is re-offered by its recorded addition.
-      const pooled = indexOfPool(this.pool).texts
       const redeclared = tools.some((tool, position) => {
         // A state read back from JSON has an ordinary prototype, so only own names record declarations.
         const before = Object.hasOwn(this.declared, tool.name) ? this.declared[tool.name] : undefined
-        return before !== undefined && pooled[before] !== interned.texts[position]
+        return before !== undefined && before !== interned.ids[position]
       })
-      if (this.baselineSeq === undefined || event.data.reason === 'series' || event.data.startsSeries || redeclared) {
+      if (this.baselineSeq === undefined || data.reason === 'series' || data.startsSeries || redeclared) {
         this.baselineSeq = event.seq
         this.declared = declarationsOf(tools, interned.ids)
         this.history = { tools: interned.ids, updates: [] }
@@ -216,16 +225,17 @@ const transitions = {
     } else {
       const { message, headerSeq } = event.data
       const declaredBy = headerSeq === undefined ? undefined : headerAt(this.headers, headerSeq)
+      const { names } = indexOfPool(this.pool)
       const additions = message.content.flatMap((block) => {
         if (block.type !== 'tool-addition') return []
-        const id = declaredBy?.tools.find(id => definitionAt(this.pool, id).name === block.toolName)
+        const id = declaredBy?.tools.find(id => names[id] === block.toolName)
         if (id === undefined) throw new Error(`tool history: missing definition for ${block.toolName}`)
         return [id]
       })
       // The fields published by earlier states stay untouched: this message writes to copies.
       if (additions.length > 0) {
         this.declared = copyDeclarations(this.declared)
-        for (const id of additions) this.declared[definitionAt(this.pool, id).name] = id
+        for (const id of additions) this.declared[names[id] as string] = id
       }
       this.available = [...this.available]
       for (const block of message.content) {
@@ -244,23 +254,24 @@ const transitions = {
    * @returns initial declarations and historically resolved additions for the current series.
    */
   snapshot(): ToolHistory {
-    const activeNames = this.active.map(id => definitionAt(this.pool, id).name)
+    const { names } = indexOfPool(this.pool)
+    const activeNames = this.active.map(id => names[id] as string)
     // Sessions written before tool-update emission have headers without matching updates.
     if (activeNames.length !== this.available.length || activeNames.some(name => !this.available.includes(name))) {
-      let view = fallbackViews.get(this.active)
+      let view = fallbackViews.get(this.active)?.deref()
       if (view === undefined) {
         view = { tools: lookupTools(this.pool, this.active), updates: [] }
-        fallbackViews.set(this.active, view)
+        fallbackViews.set(this.active, new WeakRef(view))
       }
       return view
     }
-    let view = historyViews.get(this.history)
+    let view = historyViews.get(this.history)?.deref()
     if (view === undefined) {
       view = {
         tools: lookupTools(this.pool, this.history.tools),
         updates: this.history.updates.map(update => ({ messageId: update.messageId, additions: lookupTools(this.pool, update.additions) })),
       }
-      historyViews.set(this.history, view)
+      historyViews.set(this.history, new WeakRef(view))
     }
     return view
   },

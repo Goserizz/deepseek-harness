@@ -43,6 +43,8 @@ After a successful call, close the data yourself or pass it to [`ctx.agents.crea
 
 ### Read-only and writable data
 
+Snapshots retain immutable event envelopes. Accessing `event.data` can synchronously read a stored payload even after the handle closes.
+
 `ReadonlySessionData` exposes `header`, `inheritedEventCount`, `seq`, `isEmpty`, the optional `persistedEventCount`, `readEvents(from?, to?)`, `eventAt(seq)`, `snapshotEvents(from?, to?)`, `getState(key)`, `getStates(keys?)`, and `fork(childId, options)`. `eventAt` and `snapshotEvents` are synchronous transitional reads; new code uses `readEvents`. `SessionData` adds `append(events)`, `flush()`, `close()`, and `readonlyView()`, and owns its write handle until `close()`; a read-only instance rejects `append` with `HarnessError` code `SESSION_DATA_READONLY`. A writable instance returns one cached forwarding read-only view from `readonlyView()`, a read-only instance returns itself, and views stay readable after the data closes; `Session.readonlyView()`, added by module augmentation, returns that same view.
 
 <a id="register-and-read-state"></a>

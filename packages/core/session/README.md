@@ -119,6 +119,8 @@ Each validator checks the value it receives against the format and throws on the
 
 Append, seed/restore, and event adoption/snapshot reject any `header.system` and exactly empty optional request-header fields (`tools: []`, `adapterDefaults: {}`) instead of normalizing input. Tool-result `data.error` is allowed only when the first-class message has `isError === true`; failure identity remains optional. Adoption validates event-local metadata but not referenced history or replacement membership.
 
+Storage providers can keep small decoded rows inline with `freezeInlineSessionEvent()` or supply immutable payloads through `withSessionEventData()`. Writers may borrow exact envelopes recognized by `isImmutableSessionEvent()` across awaits. For live events created with `freezeSessionEvent()`, call `releaseSessionEventData()` only after an independent copy is readable. The synchronous reader must serve equivalent deeply frozen data for the event's lifetime, including after the handle closes. Forks and held snapshots keep their own envelopes.
+
 `checkSessionLog` checks only event envelopes, sequences, and inherited cuts. Surface replay is a separate step: constructing a Session replays the accepted events through a surface validator, while [`validateSessionLog`](../session-store/README.md#validate-a-log) in the Session Store runs both checks over a complete log without constructing a Session.
 
 `buildSessionHeader(id, meta?)` builds the current-format header from caller-supplied `SessionHeaderMeta` fields; `SessionDataService.create(id, meta)` calls it internally, while direct callers need it only for persistence writes, import, or an explicit complete header. `createdAt` defaults to the current time and `isSeeded` to false; the result is neither validated nor frozen. `needsInheritedSeedMarker(header, events, inheritedEventCount)` reports whether a seeded log lacks `session/end-seed { inherited: true }` at its cut, the condition under which Session construction appends that marker to a borrowed seed; an earlier ancestor marker does not count.
@@ -165,7 +167,7 @@ This section explains how the package realizes the behavior above; the observabl
 
 ### Design concept
 
-The package contains the definitions that every writer and reader of a Session log shares, and no object that owns a log. Each function takes the events or the header it works on as arguments; `ToolCallRecovery` is the one class with mutable state, and it keeps pending tool requests, not events. The package never imports the Session Store, at run time or in a type position, so a consumer of these definitions does not load the implementation of the store.
+The package contains the definitions that every writer and reader of a Session log shares, and no object that owns a log. Each event owns its payload reader. `ToolCallRecovery` retains only pending tool requests and the latest sequence and timestamp. The package never imports the Session Store, at run time or in a type position, so a consumer of these definitions does not load the implementation of the store.
 
 Each model attempt that reaches settlement commits one event: `assistant/message` carries the assembled model-visible message plus its compact timed stream, while `assistant/attempt` retains a failed, retried, cancelled, or stream-error attempt without adding model history. A hard process loss before settlement leaves no durable attempt stream.
 
@@ -194,7 +196,7 @@ Each model attempt that reaches settlement commits one event: `assistant/message
 
 ### Shared recovery
 
-`ToolCallRecovery` tracks unanswered requests from committed events without retaining event history. AgentLoop observes live steps; crash recovery and fork-seed construction replay their prefixes through `openTurnClosers`. Live failures and crash recovery use interrupted-result wording by default; fork construction passes the fork cause to select its distinct retry guidance. The caller appends recovery results before closing the step ([reference](../agent-loop/README.md)).
+`ToolCallRecovery` tracks unanswered requests from committed events without retaining event history. AgentLoop observes live steps; crash recovery and fork-seed construction use `openTurnClosers` to replay only the open tail turn. Live failures and crash recovery use interrupted-result wording by default; fork construction passes the fork cause to select its distinct retry guidance. The caller appends recovery results before closing the step ([reference](../agent-loop/README.md)).
 
 </details>
 

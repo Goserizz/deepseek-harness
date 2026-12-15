@@ -93,8 +93,6 @@ it('publishes a complete-log result independently of the visible page and releas
   const fiber = await ctx.sessionProjections.register(definition)
   const session = await createLiveSession(ctx, { id: brandString<SessionId>('continued') })
   expect(ctx.sessionProjections.getProjections(session).values.conversationContinuation).toBeNull()
-  const history: SessionEvent[] = []
-  ctx.on('session/event', (_session, event) => { history.push(event) })
   const changed = vi.fn<Parameters<typeof ctx.sessionProjections.onChanged>[0]>()
   ctx.sessionProjections.onChanged(changed)
   const started = session.append('turn/start', { turn: 1 }).seq
@@ -111,7 +109,7 @@ it('publishes a complete-log result independently of the visible page and releas
   }
   session.append('assistant/attempt', { turn: 1, step: 601, stream: [] })
   const ending = session.append('turn/end', { turn: 1, reason: failed('SERVER') }).seq
-  const page = paginate(history, undefined, 500, ending, { minMessages: 50, minTurns: 2 })
+  const page = await paginate(session.readonlyView(), undefined, 500, ending, { minMessages: 50, minTurns: 2 })
   expect(page.hasMore).toBe(true)
   expect(page.events.some(event => event.type === 'turn/start')).toBe(false)
   expect(ctx.sessionProjections.getProjections(session).values.conversationContinuation).toBe(ending)

@@ -32,6 +32,7 @@ import type {
   SessionHandleReadOptions,
   SessionHandleReadResult,
 } from '@deepseek-ai/dsh-session-persistence'
+import { snapshotAppend } from './encode-batch.ts'
 import type { SessionWriteLease } from './lease.ts'
 
 /** Maximum intentional wait before a routed live session batch starts writing. */
@@ -46,6 +47,8 @@ export interface JsonlHandleStorage {
     isMaterialized: boolean,
     inheritedEventCount: SessionLogOffset,
   ): Promise<void>
+  /** Attach independent disk-backed data after an event has committed. */
+  releasePayload(original: SessionEvent, persisted: SessionEvent): void
   /** Materialize the header-only artifact for an explicitly flushed empty session. */
   persistHeader(header: SessionHeader, inheritedEventCount: SessionLogOffset): Promise<void>
   /** Truncate a torn physical tail before the first new append lands. */
@@ -88,8 +91,8 @@ export class JsonlSessionHandle implements SessionHandle {
   private chain: Promise<unknown> = Promise.resolve()
   private closing: Promise<void> | undefined
   private observedLength = 0
-  /** Routed live events awaiting their batching deadline (persistence-owned copies). */
-  private buffered: SessionEvent[] = []
+  /** Keep the original envelope for post-commit release and a detached value for every write attempt. */
+  private buffered: Array<{ original: SessionEvent; snapshot: SessionEvent }> = []
   private batchTimer: ReturnType<typeof setTimeout> | undefined
   /** Set when a drain failed; the automatic timer stays quiet until the next drain. */
   private drainPaused = false
@@ -191,12 +194,11 @@ export class JsonlSessionHandle implements SessionHandle {
    */
   async append(events: readonly SessionEvent[], options?: SessionHandleAppendOptions): Promise<void> {
     this.assertOpen('append')
-    // Validate and deep-snapshot the batch HERE, before queueing behind the
-    // chain, so the checked value is exactly the value persisted.
-    const batch = materializeAppendBatch(events)
+    const batch = snapshotAppend(events)
     return this.run('append', async () => {
       options?.signal?.throwIfAborted()
       await this.persistContiguous(batch)
+      for (const event of batch) this.storage.releasePayload(event, event)
     })
   }
 
@@ -277,7 +279,7 @@ export class JsonlSessionHandle implements SessionHandle {
    *   (the events stay buffered; the next {@link drainLive} retries loudly).
    */
   enqueueLive(event: SessionEvent, reportBackgroundFailure: (error: unknown) => void): void {
-    this.buffered.push(structuredClone(event))
+    this.buffered.push({ original: event, snapshot: structuredClone(event) })
     if (this.batchTimer !== undefined || this.drainPaused) return
     this.batchTimer = setTimeout(() => {
       this.batchTimer = undefined
@@ -310,12 +312,13 @@ export class JsonlSessionHandle implements SessionHandle {
         // while-guard saw is still here when the chained turn runs.
         const batch = this.buffered.splice(0)
         try {
-          await this.persistContiguous(materializeAppendBatch(batch))
+          await this.persistContiguous(materializeAppendBatch(batch.map(entry => entry.snapshot)))
         } catch (error: unknown) {
           this.buffered = batch.concat(this.buffered)
           this.drainPaused = true
           throw error
         }
+        for (const { original, snapshot } of batch) this.storage.releasePayload(original, snapshot)
       })
     }
   }

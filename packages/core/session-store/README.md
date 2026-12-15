@@ -111,13 +111,13 @@ export function detached(data: SessionData): SessionInterface {
 
 ### Validate a log
 
-`validateSessionLog(header, events?, inheritedEventCount?, eventState?, projections?)` runs every check that constructing a Session performs, in the same two-phase order and with the same errors as that construction, without constructing one. Without `eventState` it checks borrowed seed values that were copied before validation; with `detached` or `shared-frozen` it validates and deeply freezes the adopted header in place and leaves events uncopied. The Session identity comes from `header.id`, and no in-memory inherited marker is appended. `checkSessionLog` in `dsh-session` runs the header, event-envelope, sequence, and inherited-cut checks; surface replay runs afterwards, when the Session is constructed or inside `validateSessionLog`, so a log that is invalid in several places can report a different first error than an interleaved per-event check.
+`validateSessionLog(header, events?, inheritedEventCount?, eventState?, projections?)` runs every check that constructing a Session performs, in the same two-phase order and with the same errors as that construction, without constructing one. Without `eventState` it checks borrowed seed values that were copied before validation; with `detached` or `shared-frozen` it validates and deeply freezes the adopted header in place and leaves events uncopied. The Session identity comes from `header.id`, and no in-memory inherited marker is appended. For a log already checked by `checkSessionLog`, `validateSessionSurface(checked, projections?)` runs just the surface replay. `checkSessionLog` in `dsh-session` runs the header, event-envelope, sequence, and inherited-cut checks; surface replay runs afterwards, when the Session is constructed or inside `validateSessionLog`, so a log that is invalid in several places can report a different first error than an interleaved per-event check.
 
 <a id="append-and-derive"></a>
 
 ### Append and derive
 
-`session.append(type, data, opts?)` commits one typed event. It rejects read-only instances before reading payload fields, snapshots and freezes valid JSON, then rechecks write permission before committing and notifying observers. `session.deriveMessages()` projects the log into the `Message[]` the model sees, incrementally and cached:
+`session.append(type, data, opts?)` commits one typed event. It rejects read-only instances before reading payload fields, snapshots and freezes valid JSON, then rechecks write permission before committing and notifying observers. `session.deriveMessages()` returns the `Message[]` the model sees.
 
 ```text
 session.append('user/message', { role: 'user', content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } },
@@ -196,7 +196,7 @@ Every append uses the shared iterative `snapshotJsonValue()` pass, which reads, 
 
 ### Derived history
 
-`deriveMessages()` caches deep-frozen projections and returns a fresh array per call. Plugin-owned projections change derived content without mutating recorded messages. Replacements and projection decisions invalidate the cache. [`deriveEventMessage`](../session/README.md#derived-history) in `@deepseek-ai/dsh-session` defines the message that each event derives to.
+`deriveMessages()` walks the current surface and returns a fresh array. Weak references reuse frozen messages and tool-history snapshots while callers hold them. Historical tool definitions resolve through their original headers. A storage provider can also back projected messages. Accessing these values can synchronously read storage. Plugin-owned projections change derived content without mutating recorded messages. Replacements and projection decisions invalidate the cache. [`deriveEventMessage`](../session/README.md#derived-history) in `@deepseek-ai/dsh-session` defines the message that each event derives to.
 
 `surface.systemNodes` exposes current system sequences and whether their logged content arrays are empty, in surface order. Each read scans the current surface nodes, so the list reflects actual replaced positions; citations outside a replaced range do not remove nodes.
 

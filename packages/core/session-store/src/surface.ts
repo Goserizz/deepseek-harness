@@ -21,6 +21,7 @@ import type {
   SessionMessageProjection,
   SessionSeqCursor,
   SessionSurface,
+  StoreProjection,
   SurfaceFoldReplacement,
   SurfaceFoldResult,
   SurfaceOp,
@@ -37,7 +38,7 @@ interface SurfaceFoldState {
   nodes: SessionSeq[]
   replaceGeneration: number
   contentGeneration: number
-  projectedMessages: Map<SessionSeq, Message>
+  projectedMessages: ProjectedMessages
   projections: Set<SessionMessageProjection>
 }
 
@@ -52,11 +53,11 @@ interface SurfaceReplacePlan extends SurfaceFoldReplacement {
 type SurfacePlan =
   | { kind: 'append'; seq: SessionSeq }
   | SurfaceReplacePlan
-  | { kind: 'project'; projection: SessionMessageProjection; messages: ReadonlyMap<SessionSeq, Message> }
+  | { kind: 'project'; projection: SessionMessageProjection; readers: ReadonlyMap<SessionSeq, () => Message> }
 
 /** Create an empty surface fold state. */
 function createFoldState(): SurfaceFoldState {
-  return { nodes: [], replaceGeneration: 0, contentGeneration: 0, projectedMessages: new Map(), projections: new Set() }
+  return { nodes: [], replaceGeneration: 0, contentGeneration: 0, projectedMessages: new ProjectedMessages(), projections: new Set() }
 }
 
 /** Resolve tool additions against their immutable historical request header. */
@@ -65,16 +66,18 @@ function assertDeveloperHeader(
   read: (seq: number) => SessionEvent | undefined,
 ): void {
   if (event.type !== 'developer/message') return
-  validateSessionEventData(event, `developer/message at seq ${event.seq}`)
-  if (event.data.headerSeq === undefined) return
-  const headerSeq = event.data.headerSeq
+  const data = event.data
+  validateSessionEventData({ type: event.type, data }, `developer/message at seq ${event.seq}`)
+  const headerSeq = data.headerSeq
+  if (headerSeq === undefined) return
   const headerEvent = read(headerSeq)
   if (headerSeq >= event.seq || headerEvent?.type !== 'request/header') {
     throw new Error('developer/message headerSeq must reference an earlier request/header')
   }
-  for (const block of event.data.message.content) {
+  const tools = headerEvent.data.header.tools ?? []
+  for (const block of data.message.content) {
     if (block.type !== 'tool-addition') continue
-    const definitions = headerEvent.data.header.tools?.filter(tool => tool.name === block.toolName) ?? []
+    const definitions = tools.filter(tool => tool.name === block.toolName)
     if (definitions.length !== 1) {
       throw new Error(`developer/message tool-addition "${block.toolName}" must name exactly one tool in headerSeq ${headerSeq}`)
     }
@@ -85,6 +88,61 @@ function assertDeveloperHeader(
     if (Object.hasOwn(definition, 'deferLoading') && definition.deferLoading !== true) {
       throw new Error('developer/message referenced tool deferLoading must be true when present')
     }
+  }
+}
+
+/** A published projection retains its identity while a caller holds it. */
+function readBackedMessage(read: () => Message, previous?: Message): () => Message {
+  let reference = previous === undefined ? undefined : new WeakRef(previous)
+  return () => {
+    const held = reference?.deref()
+    if (held !== undefined) return held
+    const value = read()
+    reference = new WeakRef(value)
+    return value
+  }
+}
+
+/** Mutable fold state and the read-only map supplied to plugin interpreters. */
+class ProjectedMessages implements ReadonlyMap<SessionSeq, Message> {
+  private readers: Map<SessionSeq, () => Message>
+  private store?: StoreProjection
+
+  constructor(from?: ProjectedMessages) {
+    this.readers = new Map(from?.readers)
+    if (from?.store !== undefined) this.store = from.store
+  }
+
+  useStorage(store: StoreProjection): void {
+    if (this.store !== undefined) return
+    this.store = store
+    for (const [seq, read] of this.readers) {
+      const message = read()
+      this.readers.set(seq, readBackedMessage(store(message), message))
+    }
+  }
+
+  prepare(messages: ReadonlyMap<SessionSeq, Message>): Map<SessionSeq, () => Message> {
+    const readers = new Map<SessionSeq, () => Message>()
+    for (const [seq, message] of messages) {
+      readers.set(seq, this.store === undefined ? () => message : readBackedMessage(this.store(message)))
+    }
+    return readers
+  }
+
+  apply(readers: ReadonlyMap<SessionSeq, () => Message>): void {
+    for (const [seq, read] of readers) this.readers.set(seq, read)
+  }
+
+  get size() { return this.readers.size }
+  get(seq: SessionSeq) { return this.readers.get(seq)?.() }
+  has(seq: SessionSeq) { return this.readers.has(seq) }
+  keys() { return this.readers.keys() }
+  *values(): MapIterator<Message> { for (const read of this.readers.values()) yield read() }
+  *entries(): MapIterator<[SessionSeq, Message]> { for (const [seq, read] of this.readers) yield [seq, read()] }
+  [Symbol.iterator]() { return this.entries() }
+  forEach(callback: (value: Message, key: SessionSeq, map: ReadonlyMap<SessionSeq, Message>) => void, thisArg?: object) {
+    for (const [seq, message] of this) callback.call(thisArg, message, seq, this)
   }
 }
 
@@ -144,16 +202,10 @@ function assertToolResultRewrite(
     if (original?.type !== 'tool/result') {
       throw new Error('tool/result surface replacement must target a current tool/result')
     }
-    const originalRest = { ...original.data } as Record<string, unknown>
-    const replacementRest = { ...event.data } as Record<string, unknown>
-    originalRest['message'] = {
-      ...original.data.message,
-      content: null,
-    }
-    replacementRest['message'] = {
-      ...event.data.message,
-      content: null,
-    }
+    const originalData = original.data
+    const replacementData = event.data
+    const originalRest = { ...originalData, message: { ...originalData.message, content: null } }
+    const replacementRest = { ...replacementData, message: { ...replacementData.message, content: null } }
     if (!isDeepEqualJson(originalRest, replacementRest)) {
       throw new Error('tool/result surface replacement may change only content')
     }
@@ -203,12 +255,13 @@ function planSurfaceEvent(
   const projection = projections.find(item => item.type === event.type)
   if (projection !== undefined) {
     let projectionEvents: readonly SessionEvent[] | undefined
-    return { kind: 'project', projection, messages: projection.project(event, {
+    const messages = projection.project(event, {
       nodes: state.nodes,
       get events() { return candidates === undefined ? events : (projectionEvents ??= [...events, ...candidates]) },
       baseSeq,
       messages: state.projectedMessages,
-    }) }
+    })
+    return { kind: 'project', projection, readers: state.projectedMessages.prepare(messages) }
   }
   if (MESSAGE_PROJECTION_EVENT_TYPES.has(event.type)) {
     throw new Error(`session event "${event.type}" requires a message projection; load its owning plugin or supply its projection definition`)
@@ -255,7 +308,7 @@ function applySurfacePlan(
     state.replaceGeneration += 1
     state.contentGeneration += 1
   } else if (plan?.kind === 'project') {
-    for (const [seq, message] of plan.messages) state.projectedMessages.set(seq, message)
+    state.projectedMessages.apply(plan.readers)
     state.projections.add(plan.projection)
     state.contentGeneration += 1
   }
@@ -352,7 +405,7 @@ export class SurfaceManager implements SessionSurface {
     const state: SurfaceFoldState = {
       ...this._state,
       nodes: [...this._state.nodes],
-      projectedMessages: new Map(this._state.projectedMessages),
+      projectedMessages: new ProjectedMessages(this._state.projectedMessages),
       projections: new Set(this._state.projections),
     }
     const plans = events.map((event, index) => {
@@ -367,6 +420,16 @@ export class SurfaceManager implements SessionSurface {
       this._lastProcessedSeq = lastProcessedSeq
       this._pendingPlan = undefined
     }
+  }
+
+  /**
+   * Move committed projection values into the first available immutable backing store.
+   * @param store - store for derived messages that remains readable after writer teardown.
+   */
+  useProjectionStorage(store: StoreProjection): void {
+    const pending = this._pendingPlan
+    if (pending?.plan?.kind === 'project' && this.log[pending.expectedSeq - this.baseSeq] === pending.event) this._processDelta()
+    this._state.projectedMessages.useStorage(store)
   }
 
   /** Monotonic count of folded positional replacements. */

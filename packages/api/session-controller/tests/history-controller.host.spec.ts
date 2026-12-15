@@ -105,6 +105,51 @@ describe('HistoryController passive reads', () => {
     expect(page.records.at(-1)?.event.seq).toBe(f.session.seq - 1)
   })
 
+  it('reads bounded windows at the captured cursor during concurrent appends', async () => {
+    const f = await fixture()
+    const addTurn = (turn: number) => {
+      f.session.append('turn/start', { turn })
+      f.session.append('assistant/message', {
+        turn, step: 1, stream: [],
+        message: createMessage({ role: 'assistant', content: [{ type: 'text', text: String(turn) }], source: { kind: 'model', provider: 'p', model: 'm' } }),
+      }, { surfaceOp: 'append' })
+      f.session.append('turn/end', { turn, reason: { kind: 'completed' } })
+    }
+    for (let turn = 1; turn <= 300; turn++) addTurn(turn)
+    const data = f.session.readonlyView()
+    const read = data.readEvents.bind(data)
+    const windows = vi.spyOn(data, 'readEvents').mockImplementationOnce(async (start, end) => {
+      addTurn(301)
+      return read(start, end)
+    })
+    const snapshot = vi.spyOn(f.session, 'snapshotEvents')
+    const page = await f.history.events({ address: f.address, maxMessages: 3 }, f.abort.signal)
+    expect(page.cursor).toBe(899)
+    expect(page.records.map(r => r.event.seq)).toEqual([892, 893, 894, 895, 896, 897, 898, 899])
+    expect(page.hasMore).toBe(true)
+    expect(windows.mock.calls).toEqual([[772, 900], [892, 900]])
+    windows.mockClear()
+    const prior = await f.history.events({ address: f.address, beforeSeq: 892, maxMessages: 50 }, f.abort.signal)
+    expect(prior.records).toHaveLength(150)
+    expect(prior.records[0]?.event.seq).toBe(742)
+    expect(prior.records.at(-1)?.event.seq).toBe(891)
+    expect(windows.mock.calls).toEqual([[764, 892], [636, 764], [742, 892]])
+    expect(snapshot).not.toHaveBeenCalled()
+  })
+
+  it('stops scanning older windows when a history read is cancelled', async () => {
+    const f = await fixture()
+    f.session.append('turn/start', { turn: 1 })
+    const data = f.session.readonlyView()
+    const read = data.readEvents.bind(data)
+    const windows = vi.spyOn(data, 'readEvents').mockImplementationOnce(async (start, end) => {
+      f.abort.abort(new Error('cancelled page'))
+      return read(start, end)
+    })
+    await expect(f.history.events({ address: f.address }, f.abort.signal)).rejects.toThrow('cancelled page')
+    expect(windows).toHaveBeenCalledOnce()
+  })
+
   it('keeps the append copy a model-facing replacement shadowed', async () => {
     const f = await fixture()
     f.session.append('turn/start', { turn: 1 })
