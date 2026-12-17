@@ -4,6 +4,9 @@ set -euo pipefail
 version=${1:?release version}
 tag="dsh-v${version}"
 test "$(python3 -c 'import json; print(json.load(open("package.json"))["version"])')" = "$version"
+if ! git cat-file -e "$tag^{commit}" 2>/dev/null; then
+  git fetch --no-tags --depth=1 https://github.com/deepseek-ai/deepseek-harness.git "refs/tags/$tag:refs/tags/$tag"
+fi
 git cat-file -e "$tag^{commit}"
 # The original repair must still be present, not only an unrelated patch series.
 if git diff --quiet "$tag" HEAD -- packages/core/session-data/src/data-array.ts; then
