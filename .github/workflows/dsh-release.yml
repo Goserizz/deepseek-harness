@@ -67,6 +67,8 @@ jobs:
             echo "::error title=DSH release preparation::$message"
             exit 1
           fi
+
+# Retry pending repaired rc.3 packaging when a hosted macOS ARM64 runner is available.
           cat "$log"
       - name: Check candidate preserves the memory repairs
         if: steps.sync.outputs.proceed == 'true'
