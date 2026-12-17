@@ -41,6 +41,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: true
+      - name: Preserve tooling outside the candidate source
+        run: |
+          install -m 700 .github/fork/verify-patch.sh "$RUNNER_TEMP/verify-patch.sh"
       - name: Fetch official source and rebase the maintained patch series
         id: sync
         env:
@@ -67,7 +70,7 @@ jobs:
         if: steps.sync.outputs.proceed == 'true'
         run: |
           git switch --detach "${{ steps.sync.outputs.commit }}"
-          bash .github/fork/verify-patch.sh "${{ steps.sync.outputs.version }}"
+          bash "$RUNNER_TEMP/verify-patch.sh" "${{ steps.sync.outputs.version }}"
           git diff --name-only "${{ steps.sync.outputs.commit }}^" "${{ steps.sync.outputs.commit }}" > "$RUNNER_TEMP/maintained-files.txt"
       - uses: actions/upload-artifact@v7.0.1
         if: steps.sync.outputs.proceed == 'true'
@@ -89,6 +92,14 @@ jobs:
           ref: ${{ needs.prepare.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Keep release tooling separate and excluded from candidate status
+        run: |
+          echo '/.fork-tools/' >> .git/info/exclude
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .fork-tools
+          persist-credentials: false
       - uses: pnpm/action-setup@v5.0.0
         with:
           dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}
@@ -100,7 +111,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm run build:native-system
       - name: Verify patch identity and whitespace
-        run: bash .github/fork/verify-patch.sh "${{ needs.prepare.outputs.version }}"
+        run: bash .fork-tools/.github/fork/verify-patch.sh "${{ needs.prepare.outputs.version }}"
       - name: Run repaired session, persistence and paging regressions
         run: >-
           pnpm exec vitest run --maxWorkers 2
@@ -130,6 +141,14 @@ jobs:
           ref: ${{ needs.prepare.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Keep release tooling separate and excluded from candidate status
+        run: |
+          echo '/.fork-tools/' >> .git/info/exclude
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .fork-tools
+          persist-credentials: false
       - uses: pnpm/action-setup@v5.0.0
         with:
           dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}
@@ -137,7 +156,7 @@ jobs:
         with:
           node-version: 24.22.3
       - name: Build unsigned candidate from frozen dependencies
-        run: bash .github/fork/package-macos.sh "${{ needs.prepare.outputs.version }}" "$RUNNER_TEMP/fork-artifacts"
+        run: bash .fork-tools/.github/fork/package-macos.sh "${{ needs.prepare.outputs.version }}" "$RUNNER_TEMP/fork-artifacts"
       - uses: actions/upload-artifact@v7.0.1
         with:
           name: dsh-${{ needs.prepare.outputs.version }}-macos-arm64
@@ -156,6 +175,14 @@ jobs:
           ref: ${{ needs.prepare.outputs.commit }}
           fetch-depth: 0
           persist-credentials: true
+      - name: Keep release tooling separate and excluded from candidate status
+        run: |
+          echo '/.fork-tools/' >> .git/info/exclude
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .fork-tools
+          persist-credentials: false
       - uses: actions/download-artifact@v8.0.1
         with:
           pattern: dsh-${{ needs.prepare.outputs.version }}-macos-arm64
@@ -168,7 +195,7 @@ jobs:
           set -euo pipefail
           test -s dist/SHA256SUMS.txt
           test -n "$(find dist -type f -name '*.dmg' -print -quit)"
-          python3 .github/fork/release.py finalize --version "$VERSION" --commit "${{ needs.prepare.outputs.commit }}"
+          python3 .fork-tools/.github/fork/release.py finalize --version "$VERSION" --commit "${{ needs.prepare.outputs.commit }}"
           tag="dsh-fork-v$VERSION"
           prerelease=()
           if [[ "$VERSION" == *-* ]]; then prerelease+=(--prerelease); fi

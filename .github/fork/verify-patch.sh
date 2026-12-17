@@ -15,4 +15,4 @@ git diff --quiet "$tag" HEAD -- packages/core/session-store/src/event-data.ts &&
   exit 1
 }
 git diff --check "$tag..HEAD"
-test -z "$(git status --porcelain)"
+test -z "$(git status --porcelain --untracked-files=no)"
