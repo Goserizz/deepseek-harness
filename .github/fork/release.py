@@ -123,12 +123,17 @@ def sync(args):
     verified_ref = f'refs/heads/maintenance/{target}'
     verified = git('ls-remote', fork, verified_ref).split()
     release = api(f'https://api.github.com/repos/{FORK}/releases/tags/{MAINTAINED_RELEASE.format(target)}')
-    if verified and release and not args.force:
-        write_outputs({'proceed': 'false', 'version': target, 'verified_commit': verified[0]})
-        summarize(target, tag, '', verified_ref, release.get('html_url', ''), up_to_date=True)
-        return
     if verified:
-        raise ReleaseError(f'{verified_ref} already exists but its release is missing; inspect before rebuilding')
+        if not args.force:
+            if release:
+                write_outputs({'proceed': 'false', 'version': target, 'verified_commit': verified[0]})
+                summarize(target, tag, verified[0], verified_ref, release.get('html_url', ''), up_to_date=True)
+                return
+            raise ReleaseError(f'{verified_ref} already exists but its release is missing; inspect before rebuilding')
+        # An explicit repair republishes only the already tested source commit with newer packaging tooling.
+        write_outputs({'proceed': 'true', 'version': target, 'tag': tag, 'commit': verified[0], 'candidate_branch': verified_ref})
+        summarize(target, tag, verified[0], verified_ref, release.get('html_url', ''), up_to_date=False)
+        return
     tag, official = fetch_official(target)
     heads = remote_heads(fork)
     baselines = [(version_key(v), v, sha) for v, sha in heads.items() if version_key(v) < version_key(target)]

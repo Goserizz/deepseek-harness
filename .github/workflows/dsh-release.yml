@@ -58,6 +58,7 @@ jobs:
           args=()
           if [ -n "$TARGET" ]; then args+=(--target "$TARGET"); fi
           if [ "$FORCE" = true ]; then args+=(--force); fi
+          if [ "${{ github.event_name }}" = push ] && git log -1 --format=%B | grep -q '\[rebuild\]'; then args+=(--force); fi
           python3 .github/fork/release.py sync "${args[@]}"
           }
           if ! run_sync > "$log" 2>&1; then
@@ -201,6 +202,7 @@ jobs:
           prerelease=()
           if [[ "$VERSION" == *-* ]]; then prerelease+=(--prerelease); fi
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete-asset "$tag" electron-v44.11.5-darwin-arm64.zip --yes --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || true
             gh release upload "$tag" dist/* --clobber --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$tag" dist/* --target "${{ needs.prepare.outputs.commit }}" --title "DSH $VERSION · fork build" --notes "维护补丁已重放到官方 $VERSION，核心回归测试、编译、打包已完成。未经过 Apple 公证，供本机验证安装；正式启用前仍须确认。" --repo "$GITHUB_REPOSITORY" "${prerelease[@]}"
