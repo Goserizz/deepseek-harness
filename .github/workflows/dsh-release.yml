@@ -67,8 +67,6 @@ jobs:
             echo "::error title=DSH release preparation::$message"
             exit 1
           fi
-
-# Retry pending repaired rc.3 packaging when a hosted macOS ARM64 runner is available.
           cat "$log"
       - name: Check candidate preserves the memory repairs
         if: steps.sync.outputs.proceed == 'true'
@@ -209,3 +207,5 @@ jobs:
           else
             gh release create "$tag" dist/* --target "${{ needs.prepare.outputs.commit }}" --title "DSH $VERSION · fork build" --notes "维护补丁已重放到官方 $VERSION，核心回归测试、编译、打包已完成。未经过 Apple 公证，供本机验证安装；正式启用前仍须确认。" --repo "$GITHUB_REPOSITORY" "${prerelease[@]}"
           fi
+
+# Capacity retry: packaging follows the verified rc.3 source and published checks before installation.
