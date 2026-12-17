@@ -10,7 +10,7 @@ if git diff --quiet "$tag" HEAD -- packages/core/session-data/src/data-array.ts;
   echo 'Missing session-data repair in candidate' >&2
   exit 1
 fi
-if git diff --quiet "$tag" HEAD -- packages/core/session-store/src/event-data.ts; then
+if git diff --quiet "$tag" HEAD -- packages/core/session/src/event-data.ts; then
   echo 'Missing immutable event data repair in candidate' >&2
   exit 1
 fi
