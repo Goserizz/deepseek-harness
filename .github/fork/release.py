@@ -122,21 +122,10 @@ def sync(args):
     fork = args.remote or f'https://github.com/{FORK}.git'
     verified_ref = f'refs/heads/maintenance/{target}'
     verified = git('ls-remote', fork, verified_ref).split()
-    release = api(f'https://api.github.com/repos/{FORK}/releases/tags/{MAINTAINED_RELEASE.format(target)}')
     if verified:
-        certified = bool(release and any(a.get('name') == 'verification.json' and a.get('state') == 'uploaded' for a in release.get('assets', [])))
-        if not args.force:
-            if release and certified:
-                write_outputs({'proceed': 'false', 'version': target, 'verified_commit': verified[0]})
-                summarize(target, tag, verified[0], verified_ref, release.get('html_url', ''), up_to_date=True)
-                return
-            if release and not certified:
-                print(f'{tag}: existing release lacks published CUA verification; rebuilding with current tooling')
-            else:
-                raise ReleaseError(f'{verified_ref} already exists but its release is missing; inspect before rebuilding')
-        # An explicit repair republishes only the already tested source commit with newer packaging tooling.
-        write_outputs({'proceed': 'true', 'version': target, 'tag': tag, 'commit': verified[0], 'candidate_branch': verified_ref})
-        summarize(target, tag, verified[0], verified_ref, release.get('html_url', ''), up_to_date=False)
+        # GitHub certifies source after tests; packages are built only on the opted-in Mac.
+        write_outputs({'proceed': 'false', 'version': target, 'verified_commit': verified[0]})
+        summarize(target, tag, verified[0], verified_ref, '', up_to_date=True)
         return
     tag, official = fetch_official(target)
     heads = remote_heads(fork)

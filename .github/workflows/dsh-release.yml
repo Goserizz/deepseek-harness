@@ -131,10 +131,32 @@ jobs:
           packages/session/session-persistence-jsonl/tests/multi-edge-publication.spec.ts
           packages/session/session-persistence-jsonl/tests/fork-delivery.spec.ts
 
-  macos-package:
-    name: Compile and package macOS arm64
+  candidate-ready:
+    name: Certify tested source for the local Mac builder
     needs: [prepare, focused-tests]
-    if: needs.prepare.outputs.proceed == 'true'
+    if: ${{ success() && needs.prepare.outputs.proceed == 'true' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Keep certification tooling separate from the tested tree
+        run: echo '/.fork-tools/' >> .git/info/exclude
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .fork-tools
+          persist-credentials: false
+      - name: Mark the regression-tested commit for local packaging
+        run: python3 .fork-tools/.github/fork/release.py finalize --version "${{ needs.prepare.outputs.version }}" --commit "${{ needs.prepare.outputs.commit }}"
+
+  macos-package:
+    name: Retired GitHub macOS packaging
+    needs: [prepare, focused-tests]
+    # Deliberately disabled: this fork builds packages only on its opted-in local Mac.
+    if: ${{ false }}
     runs-on: macos-15
     timeout-minutes: 120
     steps:
@@ -169,7 +191,7 @@ jobs:
   publish:
     name: Publish tested maintained candidate
     needs: [prepare, focused-tests, macos-package]
-    if: ${{ success() && needs.prepare.outputs.proceed == 'true' }}
+    if: ${{ false }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7.0.1
@@ -208,4 +230,4 @@ jobs:
             gh release create "$tag" dist/* --target "${{ needs.prepare.outputs.commit }}" --title "DSH $VERSION · fork build" --notes "维护补丁已重放到官方 $VERSION，核心回归测试、编译、打包已完成。未经过 Apple 公证，供本机验证安装；正式启用前仍须确认。" --repo "$GITHUB_REPOSITORY" "${prerelease[@]}"
           fi
 
-# Capacity retry: packaging follows the verified rc.3 source and published checks before installation.
+# Only the local Mac builds artifacts; GitHub tests source and certifies its maintenance branch.
