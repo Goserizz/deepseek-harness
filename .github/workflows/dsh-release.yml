@@ -49,6 +49,7 @@ jobs:
         env:
           TARGET: ${{ inputs.version }}
           FORCE: ${{ inputs.force }}
+          GITHUB_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail

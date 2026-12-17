@@ -36,11 +36,13 @@ def version_key(value):
 
 
 def api(url):
+    token = os.environ.get('GITHUB_TOKEN') or os.environ.get('GH_TOKEN')
+    config = f'header = "Authorization: Bearer {token}"\n' if token else ''
     result = subprocess.run([
         '/usr/bin/curl', '--fail', '--silent', '--show-error', '--location', '--max-time', '30',
         '--header', 'Accept: application/vnd.github+json', '--header', 'Cache-Control: no-cache',
         '--header', 'User-Agent: dsh-fork-release', '--write-out', '\n%{http_code}', url,
-    ], capture_output=True, text=True)
+    ] + (['--config', '-'] if config else []), input=config, capture_output=True, text=True)
     body, _, status = result.stdout.rpartition('\n')
     if result.returncode == 0 and status == '200':
         try:
