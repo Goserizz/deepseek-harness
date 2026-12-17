@@ -133,7 +133,7 @@ jobs:
     name: Compile and package macOS arm64
     needs: [prepare, focused-tests]
     if: needs.prepare.outputs.proceed == 'true'
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7.0.1

@@ -11,13 +11,17 @@ pnpm install --frozen-lockfile
 pnpm run build:native-system
 pnpm run package:desktop:mac:arm64:unsigned -- --build-version "$version"
 mkdir -p "$out"
-find apps/desktop/.desktop-build -type f \( -name '*.dmg' -o -name '*.zip' \) -print
-found=$(find apps/desktop/.desktop-build -type f \( -name '*.dmg' -o -name '*.zip' \) -print -quit)
-test -n "$found"
-find apps/desktop/.desktop-build -type f \( -name '*.dmg' -o -name '*.zip' \) -exec cp {} "$out/" \;
+artifacts=()
+while IFS= read -r -d '' file; do
+  echo "Desktop artifact: $file"
+  cp "$file" "$out/"
+  artifacts+=("$(basename "$file")")
+done < <(find apps/desktop/.desktop-build -type f \( -name '*.dmg' -o -name '*.zip' \) -print0)
+test "${#artifacts[@]}" -gt 0
 app=$(find apps/desktop/.desktop-build -type d -name 'DeepSeek Harness.app' -print -quit)
 test -n "$app"
 test -f "$app/Contents/Resources/app.asar"
 test ! -e "$app/Contents/Resources/app-update.yml"
 codesign --verify --deep --strict "$app"
-shasum -a 256 "$out"/* > "$out/SHA256SUMS.txt"
+(cd "$out" && shasum -a 256 "${artifacts[@]}" > SHA256SUMS.txt)
+test -s "$out/SHA256SUMS.txt"
