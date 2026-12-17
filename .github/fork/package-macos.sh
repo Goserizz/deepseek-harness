@@ -25,7 +25,6 @@ test -f "$app/Contents/Resources/app.asar"
 test ! -e "$app/Contents/Resources/app-update.yml"
 codesign --verify --deep --strict "$app"
 helper="$app/Contents/Resources/app.asar.unpacked/dsh/node_modules/@deepseek-ai/dsh-cua-macos"
-test -f "$helper/cua-helper.json"
 test -f "$helper/native/bin/darwin-arm64/current.json"
 test -n "$(find "$helper/native/bin/darwin-arm64" -type d -name 'DSH Computer Use.app' -print -quit)"
 (cd "$out" && shasum -a 256 "${artifacts[@]}" > SHA256SUMS.txt)
@@ -40,7 +39,7 @@ def sha(path):
             h.update(block)
     return h.hexdigest()
 helper = app/'Contents/Resources/app.asar.unpacked/dsh/node_modules/@deepseek-ai/dsh-cua-macos'
-metadata = json.loads((helper/'cua-helper.json').read_bytes())
+metadata = json.loads(pathlib.Path('packages/computer-use/cua-macos/cua-helper.json').read_bytes())
 arm64 = next(item for item in metadata['applications'] if item['architecture'] == 'arm64')
 bundle = helper/'native/bin/darwin-arm64'/arm64['bundle']/'DSH Computer Use.app'
 assert metadata['version'] == version and metadata['teamId'] == 'NAN929V4UM'
