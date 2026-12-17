@@ -129,16 +129,15 @@ def sync(args):
         git('fetch', '--no-tags', UPSTREAM, f'+refs/tags/{previous_tag}:refs/tags/{previous_tag}')
     if not git('rev-parse', '--verify', f'{previous_tag}^{{commit}}', check=False):
         raise ReleaseError(f'previous official tag {previous_tag} is unavailable')
-    branch = f'maintenance/{target}'
+    branch = f'refs/heads/candidates/{target}'
     git('fetch', '--no-tags', fork, f'+refs/heads/maintenance/{previous}:refs/remotes/fork-maintenance/{previous}')
     if git('rev-parse', f'refs/remotes/fork-maintenance/{previous}') != previous_sha:
         raise ReleaseError('previous maintenance ref moved while fetching')
     base = git('merge-base', '--is-ancestor', f'{previous_tag}^{{commit}}', previous_sha, check=False)
     if base.returncode:
         raise ReleaseError(f'previous maintenance branch does not descend from {previous_tag}')
-    if git('rev-parse', '--verify', f'refs/heads/{branch}', check=False):
-        raise ReleaseError(f'local candidate branch {branch} already exists')
-    git('switch', '--create', branch, f'{tag}^{{commit}}')
+    # Rebase an explicit previous commit in detached HEAD. A fresh runner's local branches are not a publication record.
+    git('switch', '--detach', f'{tag}^{{commit}}')
     rebase = git('-c', 'user.name=DSH Fork Maintainer', '-c', 'user.email=41898282+github-actions[bot]@users.noreply.github.com', 'rebase', '--onto', f'{tag}^{{commit}}', f'{previous_tag}^{{commit}}', previous_sha, check=False)
     if rebase.returncode:
         conflicts = git('diff', '--name-only', '--diff-filter=U', check=False).splitlines()
