@@ -148,7 +148,7 @@ jobs:
   publish:
     name: Publish tested maintained candidate
     needs: [prepare, focused-tests, macos-package]
-    if: needs.prepare.outputs.proceed == 'true' && !cancelled()
+    if: ${{ success() && needs.prepare.outputs.proceed == 'true' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7.0.1
@@ -166,6 +166,8 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
+          test -s dist/SHA256SUMS.txt
+          test -n "$(find dist -type f -name '*.dmg' -print -quit)"
           python3 .github/fork/release.py finalize --version "$VERSION" --commit "${{ needs.prepare.outputs.commit }}"
           tag="dsh-fork-v$VERSION"
           prerelease=()

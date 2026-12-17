@@ -3,7 +3,7 @@
 set -euo pipefail
 version=${1:?release version}
 tag="dsh-v${version}"
-test "$(node -p 'require("./package.json").version')" = "$version"
+test "$(python3 -c 'import json; print(json.load(open("package.json"))["version"])')" = "$version"
 git cat-file -e "$tag^{commit}"
 # The original repair must still be present, not only an unrelated patch series.
 git diff --quiet "$tag" HEAD -- packages/core/session-data/src/data-array.ts && {
