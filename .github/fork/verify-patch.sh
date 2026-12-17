@@ -1,0 +1,18 @@
+#!/bin/bash
+# Check the rebased maintained commit before any release is published.
+set -euo pipefail
+version=${1:?release version}
+tag="dsh-v${version}"
+test "$(node -p 'require("./package.json").version')" = "$version"
+git cat-file -e "$tag^{commit}"
+# The original repair must still be present, not only an unrelated patch series.
+git diff --quiet "$tag" HEAD -- packages/core/session-data/src/data-array.ts && {
+  echo 'Missing session-data repair in candidate' >&2
+  exit 1
+}
+git diff --quiet "$tag" HEAD -- packages/core/session-store/src/event-data.ts && {
+  echo 'Missing immutable event data repair in candidate' >&2
+  exit 1
+}
+git diff --check "$tag..HEAD"
+test -z "$(git status --porcelain)"

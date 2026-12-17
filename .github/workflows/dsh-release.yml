@@ -1,0 +1,177 @@
+name: DSH maintained release
+
+# Keep this workflow on the fork's automation default branch. An upstream mirror is never its default branch.
+on:
+  schedule:
+    - cron: '0 1 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Optional exact version; must still equal upstream npm latest
+        required: false
+        type: string
+      force:
+        description: Rebuild an already finalized release (never bypasses tests or patch conflicts)
+        default: false
+        type: boolean
+  push:
+    branches: [automation]
+    paths: ['.github/fork/**', '.github/workflows/dsh-release.yml']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dsh-maintained-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve official release and replay maintained fixes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      proceed: ${{ steps.sync.outputs.proceed }}
+      version: ${{ steps.sync.outputs.version }}
+      commit: ${{ steps.sync.outputs.commit }}
+      candidate_branch: ${{ steps.sync.outputs.candidate_branch }}
+      previous_version: ${{ steps.sync.outputs.previous_version }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Fetch official source and rebase the maintained patch series
+        id: sync
+        env:
+          TARGET: ${{ inputs.version }}
+          FORCE: ${{ inputs.force }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/release-sync.log"
+          run_sync() {
+          args=()
+          if [ -n "$TARGET" ]; then args+=(--target "$TARGET"); fi
+          if [ "$FORCE" = true ]; then args+=(--force); fi
+          python3 .github/fork/release.py sync "${args[@]}"
+          }
+          if ! run_sync > "$log" 2>&1; then
+            cat "$log"
+            message=$(tail -8 "$log" | tr '\n\r' '  ' | cut -c1-1400)
+            echo "::error title=DSH release preparation::$message"
+            exit 1
+          fi
+          cat "$log"
+      - name: Check candidate preserves the memory repairs
+        if: steps.sync.outputs.proceed == 'true'
+        run: |
+          git switch --detach "${{ steps.sync.outputs.commit }}"
+          bash .github/fork/verify-patch.sh "${{ steps.sync.outputs.version }}"
+          git diff --name-only "${{ steps.sync.outputs.commit }}^" "${{ steps.sync.outputs.commit }}" > "$RUNNER_TEMP/maintained-files.txt"
+      - uses: actions/upload-artifact@v7.0.1
+        if: steps.sync.outputs.proceed == 'true'
+        with:
+          name: maintained-files-${{ steps.sync.outputs.version }}
+          path: ${{ runner.temp }}/maintained-files.txt
+          retention-days: 7
+          if-no-files-found: error
+
+  focused-tests:
+    name: Regression tests on the maintained candidate
+    needs: prepare
+    if: needs.prepare.outputs.proceed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@v5.0.0
+        with:
+          dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: 24.22.3
+      - name: Install frozen workspace dependencies and build native modules
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build:native-system
+      - name: Verify patch identity and whitespace
+        run: bash .github/fork/verify-patch.sh "${{ needs.prepare.outputs.version }}"
+      - name: Run repaired session, persistence and paging regressions
+        run: >-
+          pnpm exec vitest run --maxWorkers 2
+          packages/core/session-data/tests
+          packages/core/session-store/tests/event-data.spec.ts
+          packages/core/session-store/tests/tool-history.spec.ts
+          packages/core/session-store/tests/canonical-envelopes.spec.ts
+          packages/session/session-data-persisted/tests/persisted.spec.ts
+          packages/api/session-controller/tests/history-controller.host.spec.ts
+          packages/api/session-controller/tests/continuation.host.spec.ts
+          packages/api/session-controller/tests/transport.host.spec.ts
+          packages/session/session-persistence-jsonl/tests/zstd.spec.ts
+          packages/session/session-persistence-jsonl/tests/jsonl.spec.ts
+          packages/session/session-persistence-jsonl/tests/content-admission.spec.ts
+          packages/session/session-persistence-jsonl/tests/multi-edge-publication.spec.ts
+          packages/session/session-persistence-jsonl/tests/fork-delivery.spec.ts
+
+  macos-package:
+    name: Compile and package macOS arm64
+    needs: [prepare, focused-tests]
+    if: needs.prepare.outputs.proceed == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@v5.0.0
+        with:
+          dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: 24.22.3
+      - name: Build unsigned candidate from frozen dependencies
+        run: bash .github/fork/package-macos.sh "${{ needs.prepare.outputs.version }}" "$RUNNER_TEMP/fork-artifacts"
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: dsh-${{ needs.prepare.outputs.version }}-macos-arm64
+          path: ${{ runner.temp }}/fork-artifacts/*
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish tested maintained candidate
+    needs: [prepare, focused-tests, macos-package]
+    if: needs.prepare.outputs.proceed == 'true' && !cancelled()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: true
+      - uses: actions/download-artifact@v8.0.1
+        with:
+          pattern: dsh-${{ needs.prepare.outputs.version }}-macos-arm64
+          path: dist
+      - name: Promote only the candidate whose tests, compile and packaging all passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 .github/fork/release.py finalize --version "$VERSION" --commit "${{ needs.prepare.outputs.commit }}"
+          tag="dsh-fork-v$VERSION"
+          prerelease=()
+          if [[ "$VERSION" == *-* ]]; then prerelease+=(--prerelease); fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" dist/* --target "${{ needs.prepare.outputs.commit }}" --title "DSH $VERSION · fork build" --notes "维护补丁已重放到官方 $VERSION，核心回归测试、编译、打包已完成。未经过 Apple 公证，供本机验证安装；正式启用前仍须确认。" --repo "$GITHUB_REPOSITORY" "${prerelease[@]}"
+          fi
