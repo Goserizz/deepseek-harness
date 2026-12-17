@@ -75,6 +75,15 @@ def remote_heads(remote):
     return {row.split()[1].rsplit('/', 1)[-1]: row.split()[0] for row in rows if row}
 
 
+def remote_ref(remote, ref):
+    rows = git('ls-remote', remote, ref).splitlines()
+    if not rows:
+        return None
+    if len(rows) != 1 or rows[0].split()[1] != ref:
+        raise ReleaseError(f'unexpected remote references for {ref}')
+    return rows[0].split()[0]
+
+
 def fetch_official(target):
     tag = TAG.format(target)
     git('fetch', '--no-tags', UPSTREAM, f'+refs/tags/{tag}:refs/tags/{tag}')
@@ -151,7 +160,15 @@ def sync(args):
         raise ReleaseError('replayed commit does not target the verified official release exactly')
     if not git('diff', f'{official}..HEAD', '--name-only').splitlines():
         raise ReleaseError('replayed release contains no maintained changes')
-    git('push', fork, f'HEAD:refs/heads/candidates/{target}')
+    candidate_ref = f'refs/heads/candidates/{target}'
+    previous_candidate = remote_ref(fork, candidate_ref)
+    if previous_candidate is None:
+        git('push', fork, f'HEAD:{candidate_ref}')
+    else:
+        # Candidate jobs are replayed deterministically; only refresh our own checked remote tip.
+        git('push', f'--force-with-lease={candidate_ref}:{previous_candidate}', fork, f'HEAD:{candidate_ref}')
+    if remote_ref(fork, candidate_ref) != tip:
+        raise ReleaseError(f'candidate push not confirmed at {tip}')
     write_outputs({'proceed': 'true', 'version': target, 'tag': tag, 'upstream_commit': official, 'candidate_branch': branch, 'commit': tip, 'previous_version': previous, 'previous_commit': previous_sha})
     summarize(target, tag, tip, branch, url)
 
