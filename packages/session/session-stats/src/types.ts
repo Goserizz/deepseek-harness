@@ -19,7 +19,7 @@ export {}
  * has paged in. Counts and wall times all fold from the complete durable log;
  * every field is 0 until its first contributing event lands.
  */
-export interface SessionStatsProjection {
+export interface SessionStatsWindow {
   /** Distinct turns carrying at least one closed step (`step/end`); rejected or empty turns are uncounted. */
   turns: number
   /** Closed steps (`step/end` events) — completed, failed, and cancelled steps alike. */
@@ -36,6 +36,18 @@ export interface SessionStatsProjection {
   decodeMs: number
   /** Summed provider output tokens over the same decode-timed steps. */
   decodeTokens: number
+}
+
+/**
+ * Whole-log figures plus the same fold scoped to the most recent ten turns
+ * that closed at least one step. An in-flight turn enters the window on its
+ * first `step/end`, carrying the model and first-token timings it accrued
+ * before that boundary. The window is bounded in persisted state, so paging
+ * or compaction cannot change it.
+ */
+export interface SessionStatsProjection extends SessionStatsWindow {
+  /** The same fields accumulated over the newest at most ten counted turns. */
+  recent10Turns: SessionStatsWindow
 }
 
 declare module '@deepseek-ai/dsh-session-projection/types' {
