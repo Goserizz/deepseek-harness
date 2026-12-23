@@ -7,11 +7,10 @@
  */
 
 import { createHash } from 'node:crypto'
-import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join } from 'node:path'
-import { Readable } from 'node:stream'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { Service } from '@deepseek-ai/cordis'
@@ -236,21 +235,6 @@ const PLUGIN_ROUTE = '/plugins'
  * stays a chunk request of the package `@scope/assets`.
  */
 const PACKAGE_ASSET_PATH = /^\/plugins\/(@[^/]+\/[^/]+|[^@/][^/]*)\/assets\/(.*)$/
-
-/** Expose a Node read stream as a shell-carrier Response body; cancelling the body closes the stream. */
-function transforStreamBody(stream: Readable): ReadableStream<Uint8Array> {
-  const chunks: AsyncIterator<Uint8Array> = stream[Symbol.asyncIterator]()
-  return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      const next = await chunks.next()
-      if (next.done === true) controller.close()
-      else controller.enqueue(next.value)
-    },
-    async cancel() {
-      await chunks.return?.()
-    },
-  })
-}
 
 /**
  * Expose a held bundle buffer as a Response body without copying it: the
@@ -749,18 +733,16 @@ export class ClientModuleRegistry extends Service {
    * without a Web server. Unknown URLs return 404, unsupported methods return
    * 405, and `HEAD` returns the same immutable headers without materializing a
    * body. Each bundle body is built once on its first `GET`; script
-   * construction never reads maps. A package asset is read on every request
-   * and answers 304 without a body when `If-None-Match` equals its entity tag;
-   * its body holds the file open until the caller consumes or cancels it. A
-   * bundle, map, or chunk body is the held buffer itself, not a copy, so a
-   * caller must not modify its bytes.
+   * construction never reads maps. A package asset is read completely on every
+   * request and answers 304 without a body when `If-None-Match` equals its
+   * entity tag. A package asset, bundle, map, or chunk body is a held buffer,
+   * not a copy, so a caller must not modify its bytes.
    * @param request - shell-carrier request for a `/plugins` resource.
    * @returns the exact response also exposed by the optional Web route.
    */
   async fetchBundle(request: Request): Promise<Response> {
     const resource = await this.bundleResource(request.method, request.url, request.headers.get('if-none-match') ?? undefined)
-    const body = resource.body === undefined ? null
-      : resource.body instanceof Readable ? transforStreamBody(resource.body) : heldBody(resource.body)
+    const body = resource.body === undefined ? null : heldBody(resource.body)
     return new Response(body, {
       status: resource.status,
       ...(resource.headers === undefined ? {} : { headers: resource.headers }),
@@ -1245,24 +1227,23 @@ export class ClientModuleRegistry extends Service {
    * package's `./assets/*` export as a self-reference, so unexported,
    * `.`/`..`, missing, and directory paths answer 404. The build writes each
    * asset's content revision into its file name, so a served path names one
-   * content: the body streams from disk on every request, and the path is the
-   * entity tag.
+   * content: each GET reads the complete body into memory before a success
+   * response exists, and the path is the entity tag. Reading eagerly is
+   * deliberate: opening a lazy Node stream after a 200 was already sent let a
+   * failed read turn into a successful chunked response truncated at zero
+   * bytes instead of an HTTP error.
    * @param method - request method.
    * @param record - the active row of the addressed package, or undefined when it is not active.
    * @param assetPath - percent-encoded path below the package's `assets/` route segment.
    * @param ifNoneMatch - request `If-None-Match` field.
    * @returns the route answer.
    */
-  private assetResponse(
+  private async assetResponse(
     method: 'GET' | 'HEAD',
     record: WebPluginRecord | undefined,
     assetPath: string,
     ifNoneMatch: string | undefined,
-  ): {
-    status: number
-    headers?: Record<string, string>
-    body?: Readable
-  } {
+  ): Promise<{ status: number; headers?: Record<string, string>; body?: Buffer }> {
     if (record === undefined || assetPath === '') return { status: 404 }
     let file: string
     try {
@@ -1284,7 +1265,17 @@ export class ClientModuleRegistry extends Service {
       ...(mediaType === 'image/svg+xml' ? { 'content-security-policy': "script-src 'none'" } : {}),
     }
     if (ifNoneMatch === headers.etag) return { status: 304, headers }
-    return { status: 200, headers, ...(method === 'HEAD' ? {} : { body: createReadStream(file) }) }
+    if (method === 'HEAD') return { status: 200, headers }
+    let body: Buffer
+    try {
+      body = await readFile(file)
+    } catch (error) {
+      // A file that vanished after resolution is absent, not a failed 200.
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || code === 'ENOTDIR') return { status: 404 }
+      throw error
+    }
+    return { status: 200, headers, body }
   }
 
   /**
@@ -1296,14 +1287,14 @@ export class ClientModuleRegistry extends Service {
   private async bundleResource(method: string | undefined, url: string, ifNoneMatch: string | undefined): Promise<{
     status: number
     headers?: Record<string, string>
-    body?: Buffer | Readable
+    body?: Buffer
   }> {
     if (method !== 'GET' && method !== 'HEAD') return { status: 405 }
     const requestUrl = new URL(url, 'http://x')
     const asset = PACKAGE_ASSET_PATH.exec(requestUrl.pathname)
     if (asset !== null) {
       const [, packageName = '', assetPath = ''] = asset
-      return this.assetResponse(method, this.table.get(packageName), assetPath, ifNoneMatch)
+      return await this.assetResponse(method, this.table.get(packageName), assetPath, ifNoneMatch)
     }
     const resourceUrl = `${requestUrl.pathname}${requestUrl.search}`
     const response = this.responses.get(resourceUrl)

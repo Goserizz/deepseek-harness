@@ -48,6 +48,8 @@ Mount the plugin beside the session store and the projection registry when clien
 
 Every field starts at 0. Clients receive the whole value through the projection snapshot and change feed. A missing `sessionStats` key means the figures are unavailable. The [Chat composer](../../client/ui-chat/README.md#turn-token-usage) omits the activity control in that case.
 
+`recent10Turns` repeats those eight fields over the newest at most ten distinct turns that have closed at least one step. A turn joins the window on its first `step/end`, carrying model and first-token time it already accrued; an in-flight turn with no closed step contributes nothing. Tool time is attributed to the turn that dispatched the call. The fold keeps ten counted turns plus at most one not-yet-counted current turn, so memory is bounded regardless of session length and older turns are evicted first.
+
 ### Failures and recovery
 
 The unit is inert without the projection registry: `inject` keeps the fiber pending and nothing registers, so other assemblies lack the `sessionStats` key. Unmounting the plugin removes the key, because registrations are effects on the mounting fiber. A crash-interrupted step counts after the session reloads, when crash recovery appends its synthetic `step/end`.
