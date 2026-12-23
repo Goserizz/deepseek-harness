@@ -55,15 +55,22 @@ interface SessionStatsTotals {
  * plain JSON per the unit contract (persisted-cache precondition).
  */
 interface SessionStatsState extends SessionStatsTotals {
+  /** Last ten counted turns plus at most one current turn still awaiting its first `step/end`. */
+  recentTurns: RecentTurnStats[]
   /** Turn of the last counted `step/end`; null before the first. */
   lastTurn: number | null
   /** The open step's boundary facts; null outside a step or after its message assembled. */
   openStep: { turn: number; step: number; startTime: number; firstTokenTime: number | null } | null
-  /** Dispatch times of tool calls whose result has not landed, by callId. */
-  pendingCalls: Record<string, number>
+  /** Dispatch times and owning turns of tool calls whose result has not landed, by callId. */
+  pendingCalls: Record<string, { startTime: number; turn: number }>
 }
 
-const sessionStatsSchema = z.object({
+/** One turn's bounded contribution; `turns` is 1 once that turn first closes a step. */
+interface RecentTurnStats extends SessionStatsTotals {
+  turn: number
+}
+
+const statsWindowSchema = z.object({
   turns: z.number().int().nonnegative(),
   steps: z.number().int().nonnegative(),
   llmMs: z.number().nonnegative(),
@@ -74,13 +81,21 @@ const sessionStatsSchema = z.object({
   decodeTokens: z.number().nonnegative(),
 }).strict()
 
+const recentTurnSchema = statsWindowSchema.extend({
+  turn: z.number().int().nonnegative(),
+}).strict()
+
+const sessionStatsSchema = statsWindowSchema.extend({
+  recent10Turns: statsWindowSchema,
+}).strict()
+
 /**
  * The fold state's shape (totals plus in-flight boundaries), validated on
  * persisted-cache rows after their `ver` gate — the unit's input boundary.
  * The view is a strict subset of the state, so this schema extends
- * `sessionStatsSchema` (the wire output boundary) with the boundary fields.
+ * the window shape with the boundary fields.
  */
-const sessionStatsStateSchema = sessionStatsSchema.extend({
+const sessionStatsStateSchema = statsWindowSchema.extend({
   lastTurn: z.number().int().nonnegative().nullable(),
   openStep: z.object({
     turn: z.number().int().nonnegative(),
@@ -88,8 +103,45 @@ const sessionStatsStateSchema = sessionStatsSchema.extend({
     startTime: z.number().nonnegative(),
     firstTokenTime: z.number().nonnegative().nullable(),
   }).nullable(),
-  pendingCalls: z.record(z.string(), z.number().nonnegative()),
+  pendingCalls: z.record(z.string(), z.object({ startTime: z.number().nonnegative(), turn: z.number().int().nonnegative() }).strict()),
+  recentTurns: z.array(recentTurnSchema).max(11),
 })
+
+const WINDOW_ZERO: SessionStatsTotals = {
+  turns: 0, steps: 0, llmMs: 0, toolMs: 0, ttftMs: 0, ttftSteps: 0, decodeMs: 0, decodeTokens: 0,
+}
+
+/** Fold one delta into a turn's bucket; a counted turn marks its first closed step. */
+function updateRecentTurn(turns: readonly RecentTurnStats[], turn: number, delta: Partial<SessionStatsTotals>, counted = false): RecentTurnStats[] {
+  const index = turns.findIndex(entry => entry.turn === turn)
+  const base: RecentTurnStats = index === -1 ? { turn, ...WINDOW_ZERO } : { ...turns[index]! }
+  if (counted) base.turns = 1
+  for (const key of Object.keys(WINDOW_ZERO) as (keyof SessionStatsTotals)[]) {
+    if (key !== 'turns' && delta[key] !== undefined) base[key] += delta[key]
+  }
+  const next = [...turns]
+  if (index === -1) next.push(base)
+  else next[index] = base
+  // A wire window holds only counted turns. Keep room for one not-yet-counted
+  // current turn, and evict the oldest counted turn once an eleventh arrives.
+  while (next.length > 11 || next.filter(entry => entry.turns > 0).length > 10) {
+    const overCounted = next.filter(entry => entry.turns > 0).length > 10
+    const at = next.findIndex(entry => !overCounted || entry.turns > 0)
+    if (at === -1) break
+    next.splice(at, 1)
+  }
+  return next
+}
+
+/** Aggregate the last ten turns that have closed at least one step; an ongoing uncounted turn contributes nothing. */
+function recentWindow(turns: readonly RecentTurnStats[]): SessionStatsTotals {
+  const result = { ...WINDOW_ZERO }
+  for (const entry of turns) {
+    if (entry.turns === 0) continue
+    for (const key of Object.keys(result) as (keyof SessionStatsTotals)[]) result[key] += entry[key]
+  }
+  return result
+}
 
 /**
  * Provider-reported completion tokens, guarded the way the window fold guards
@@ -106,7 +158,7 @@ function usageOutputTokens(usage: unknown): number | null {
 /** The `sessionStats` unit registered on `ctx.sessionProjections` (exported for the unit spec). */
 export const sessionStatsProjectionDefinition = {
   key: 'sessionStats',
-  stateVersion: 1,
+  stateVersion: 2,
   stateSchema: sessionStatsStateSchema,
   init: () => ({
     turns: 0,
@@ -117,6 +169,7 @@ export const sessionStatsProjectionDefinition = {
     ttftSteps: 0,
     decodeMs: 0,
     decodeTokens: 0,
+    recentTurns: [],
     lastTurn: null,
     openStep: null,
     pendingCalls: {},
@@ -142,24 +195,30 @@ export const sessionStatsProjectionDefinition = {
         const firstToken = open.firstTokenTime ?? assistantStreamFirstTokenTime(event.data.stream) ?? null
         // One assembled message per step: closing the boundary means a
         // defensive duplicate cannot accrue twice.
+        const llmMs = Math.max(0, event.time - open.startTime)
         const next: SessionStatsState = {
           ...state,
-          llmMs: state.llmMs + Math.max(0, event.time - open.startTime),
+          llmMs: state.llmMs + llmMs,
           openStep: null,
+          recentTurns: updateRecentTurn(state.recentTurns, open.turn, { llmMs }),
         }
         if (firstToken !== null) {
-          next.ttftMs += Math.max(0, firstToken - open.startTime)
+          const ttftMs = Math.max(0, firstToken - open.startTime)
+          next.ttftMs += ttftMs
           next.ttftSteps += 1
+          next.recentTurns = updateRecentTurn(next.recentTurns, open.turn, { ttftMs, ttftSteps: 1 })
           const outputTokens = usageOutputTokens(event.data.usage)
           if (outputTokens !== null) {
-            next.decodeMs += Math.max(0, event.time - firstToken)
+            const decodeMs = Math.max(0, event.time - firstToken)
+            next.decodeMs += decodeMs
             next.decodeTokens += outputTokens
+            next.recentTurns = updateRecentTurn(next.recentTurns, open.turn, { decodeMs, decodeTokens: outputTokens })
           }
         }
         return next
       }
       case 'tool/call':
-        return { ...state, pendingCalls: { ...state.pendingCalls, [event.data.callId]: event.time } }
+        return { ...state, pendingCalls: { ...state.pendingCalls, [event.data.callId]: { startTime: event.time, turn: event.data.turn } } }
       case 'tool/result': {
         // Own-key check: callId is provider-minted (model/tool JSON boundary),
         // so a prototype property name ('constructor', 'toString') on a result
@@ -171,21 +230,34 @@ export const sessionStatsProjectionDefinition = {
         const pendingCalls = Object.fromEntries(
           Object.entries(state.pendingCalls).filter(([id]) => id !== callId),
         )
-        return { ...state, toolMs: state.toolMs + Math.max(0, event.time - dispatched), pendingCalls }
+        const toolMs = Math.max(0, event.time - dispatched.startTime)
+        return {
+          ...state,
+          toolMs: state.toolMs + toolMs,
+          pendingCalls,
+          recentTurns: updateRecentTurn(state.recentTurns, dispatched.turn, { toolMs }),
+        }
       }
-      case 'step/end':
+      case 'step/end': {
         return {
           ...state,
           turns: state.lastTurn === event.data.turn ? state.turns : state.turns + 1,
           steps: state.steps + 1,
           lastTurn: event.data.turn,
           openStep: null,
+          recentTurns: updateRecentTurn(state.recentTurns, event.data.turn, { steps: 1 }, true),
         }
+      }
       case 'turn/end':
         // A call whose result never landed belongs to a cancelled or failed
         // turn; results always land within their turn, so drop the leftovers
         // instead of growing persisted state forever.
-        return Object.keys(state.pendingCalls).length === 0 ? state : { ...state, pendingCalls: {} }
+        {
+          // A turn without a closed step never enters the window.
+          const recentTurns = state.recentTurns.filter(entry => entry.turn !== event.data.turn || entry.turns > 0)
+          if (Object.keys(state.pendingCalls).length === 0 && recentTurns.length === state.recentTurns.length) return state
+          return { ...state, pendingCalls: {}, recentTurns }
+        }
       default:
         return state
     }
@@ -201,6 +273,7 @@ export const sessionStatsProjectionDefinition = {
       ttftSteps: state.ttftSteps,
       decodeMs: state.decodeMs,
       decodeTokens: state.decodeTokens,
+      recent10Turns: recentWindow(state.recentTurns),
     }),
     summary: false,
   },

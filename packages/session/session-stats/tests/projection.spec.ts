@@ -23,7 +23,7 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import * as SessionStatsPlugin from '@deepseek-ai/dsh-session-stats'
 import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { sessionStatsProjectionDefinition } from '@deepseek-ai/dsh-session-stats/src/projection.ts'
-import type { SessionStatsProjection } from '@deepseek-ai/dsh-session-stats/types'
+import type { SessionStatsProjection, SessionStatsWindow } from '@deepseek-ai/dsh-session-stats/types'
 
 async function harness(withStatsPlugin: boolean): Promise<{ ctx: Context; session: Session }> {
   const ctx = new Context()
@@ -56,10 +56,13 @@ function appendEmptyAssistantMessage(session: Session, turn: number, step: numbe
 
 /** The all-zero projection value plus overrides, for exact fold expectations. */
 function totals(overrides: Partial<SessionStatsProjection> = {}): SessionStatsProjection {
-  return {
+  const { recent10Turns, ...wholeOverrides } = overrides
+  const whole: SessionStatsWindow = {
     turns: 0, steps: 0, llmMs: 0, toolMs: 0, ttftMs: 0, ttftSteps: 0, decodeMs: 0, decodeTokens: 0,
-    ...overrides,
+    ...wholeOverrides,
   }
+  // Sessions with at most ten counted turns have the same aggregate in both columns.
+  return { ...whole, recent10Turns: recent10Turns ?? whole }
 }
 
 describe('sessionStats projection unit (registry drive)', () => {
@@ -363,5 +366,72 @@ describe('sessionStats wall-time fold (controlled timestamps)', () => {
       messageAt(1_000),
       at(2_100, 'step/end', { turn: 1, step: 1 }),
     ])).toEqual(totals({ turns: 1, steps: 1 }))
+  })
+
+  it('keeps the last ten counted turns with model, first-token, decode, and tool time attributed per turn', () => {
+    const events: SessionEvent[] = []
+    for (let turn = 1; turn <= 12; turn += 1) {
+      const base = turn * 100_000
+      const callId = `turn-${turn}-tool`
+      events.push(
+        at(base, 'step/start', { turn, step: 1 }),
+        at(base + 1_000, 'assistant/message', {
+          turn, step: 1, message,
+          stream: [{ type: 'chunk', time: base + 400, chunk: { type: 'text-delta', index: 0, text: 'a' } }],
+          usage: { inputTokens: 1, outputTokens: turn * 10 },
+        }),
+        at(base + 1_100, 'tool/call', { turn, step: 1, callId, name: 'read', arguments: '{}' }),
+        at(base + 1_600, 'tool/result', { turn, step: 1, message: { source: { kind: 'tool', callId } } }),
+        at(base + 1_700, 'step/end', { turn, step: 1 }),
+        at(base + 1_800, 'turn/end', { turn, reason: { kind: 'completed' } }),
+      )
+    }
+    const result = fold(events)
+    expect(result).toEqual(totals({
+      turns: 12, steps: 12, llmMs: 12_000, toolMs: 6_000,
+      ttftMs: 4_800, ttftSteps: 12, decodeMs: 7_200, decodeTokens: 780,
+      recent10Turns: {
+        turns: 10, steps: 10, llmMs: 10_000, toolMs: 5_000,
+        ttftMs: 4_000, ttftSteps: 10, decodeMs: 6_000, decodeTokens: 750,
+      },
+    }))
+  })
+
+  it('excludes an in-flight turn until its first step closes, then carries its accrued timings into the window', () => {
+    const events: SessionEvent[] = []
+    for (let turn = 1; turn <= 10; turn += 1) {
+      events.push(
+        at(turn * 10_000, 'step/start', { turn, step: 1 }),
+        at(turn * 10_000 + 100, 'step/end', { turn, step: 1 }),
+        at(turn * 10_000 + 200, 'turn/end', { turn, reason: { kind: 'completed' } }),
+      )
+    }
+    const active = 110_000
+    events.push(
+      at(active, 'step/start', { turn: 11, step: 1 }),
+      at(active + 500, 'assistant/message', {
+        turn: 11, step: 1, message,
+        stream: [{ type: 'chunk', time: active + 100, chunk: { type: 'text-delta', index: 0, text: 'a' } }],
+        usage: { inputTokens: 1, outputTokens: 20 },
+      }),
+    )
+    const stateBefore = events.reduce<Parameters<typeof sessionStatsProjectionDefinition.apply>[0]>(
+      (folded, event) => sessionStatsProjectionDefinition.apply(folded, event),
+      sessionStatsProjectionDefinition.init(),
+    )
+    const before = sessionStatsProjectionDefinition.wire.view(stateBefore)
+    expect(before).toMatchObject({
+      turns: 10, steps: 10, llmMs: 500, ttftMs: 100, ttftSteps: 1, decodeMs: 400, decodeTokens: 20,
+    })
+    expect(before.recent10Turns).toEqual({ turns: 10, steps: 10, llmMs: 0, toolMs: 0, ttftMs: 0, ttftSteps: 0, decodeMs: 0, decodeTokens: 0 })
+
+    const stateAfter = sessionStatsProjectionDefinition.apply(stateBefore, at(active + 600, 'step/end', { turn: 11, step: 1 }))
+    const after = sessionStatsProjectionDefinition.wire.view(stateAfter)
+    expect(after).toMatchObject({
+      turns: 11, steps: 11, llmMs: 500, ttftMs: 100, ttftSteps: 1, decodeMs: 400, decodeTokens: 20,
+    })
+    expect(after.recent10Turns).toEqual({
+      turns: 10, steps: 10, llmMs: 500, toolMs: 0, ttftMs: 100, ttftSteps: 1, decodeMs: 400, decodeTokens: 20,
+    })
   })
 })
