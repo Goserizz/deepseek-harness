@@ -130,6 +130,9 @@ jobs:
           packages/session/session-persistence-jsonl/tests/content-admission.spec.ts
           packages/session/session-persistence-jsonl/tests/multi-edge-publication.spec.ts
           packages/session/session-persistence-jsonl/tests/fork-delivery.spec.ts
+          packages/session/session-stats/tests
+          packages/client/modules/tests/package-assets.client.spec.ts
+          packages/experimental/client-ui-stats/tests/stats-totals.client.spec.ts
 
   candidate-ready:
     name: Certify tested source for the local Mac builder
