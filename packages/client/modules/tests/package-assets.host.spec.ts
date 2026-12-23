@@ -1,7 +1,6 @@
-/** Host package-asset route: exported `./assets/*` files streamed under their revisioned names. */
+/** Host package-asset route: exported `./assets/*` files read under their revisioned names. */
 
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import type { ReadStream } from 'node:fs'
 import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -13,17 +12,20 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { packageAssetReference } from '../src/assets.ts'
 import { ClientModuleRegistry } from '../src/index.ts'
 
-/** File read streams the route opens, in order, to observe hashing and body streaming. */
-const opened = vi.hoisted(() => [] as { path: string; stream: ReadStream }[])
+/** Complete-file reads made by the route, and failures injected after resolution. */
+const reads = vi.hoisted(() => ({ paths: [] as string[], failures: new Map<string, NodeJS.ErrnoException>() }))
 
-vi.mock('node:fs', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:fs')>()
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
   return {
     ...actual,
-    createReadStream: (path: Parameters<typeof actual.createReadStream>[0], options?: Parameters<typeof actual.createReadStream>[1]) => {
-      const stream = actual.createReadStream(path, options)
-      opened.push({ path: String(path), stream })
-      return stream
+    readFile: async (...args: Parameters<typeof actual.readFile>) => {
+      if (typeof args[0] === 'string') {
+        reads.paths.push(args[0])
+        const failure = reads.failures.get(args[0])
+        if (failure !== undefined) throw failure
+      }
+      return actual.readFile(...args)
     },
   }
 })
@@ -45,7 +47,8 @@ afterEach(async () => {
   await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose()))
   if (root !== undefined) rmSync(root, { recursive: true, force: true })
   root = undefined
-  opened.length = 0
+  reads.paths.length = 0
+  reads.failures.clear()
 })
 
 /** Own one fresh temporary directory per test. */
@@ -121,6 +124,8 @@ interface Host {
   port: number
   /** Warnings any plugin of the composed Host logged. */
   warnings: unknown[][]
+  /** Send one raw HTTP request only. */
+  http: (path: string, init?: AssetRequestInit) => Promise<Answer>
   /**
    * Send one raw request target over HTTP, through `webServer.readResource`,
    * and through `fetchBundle`, and require identical answers.
@@ -179,7 +184,7 @@ async function composeHost(): Promise<Host> {
   }
   // The Web route registers once the injected webServer is ready.
   await expect.poll(async () => (await http(assetUrl(ASSETS_ID, 'photo.png'))).status).toBe(200)
-  return { service, port, warnings, both }
+  return { service, port, warnings, http, both }
 }
 
 /** Absolute route the browser requests for the document-relative build reference to an emitted file. */
@@ -188,7 +193,7 @@ function assetUrl(packageName: string, emittedPath: string): string {
 }
 
 describe('package asset route', () => {
-  it('streams exported assets with immutable typed headers and the path as entity tag', async () => {
+  it('serves exported assets with immutable typed headers and the path as entity tag', async () => {
     writeFixture()
     const { both } = await composeHost()
 
@@ -237,15 +242,15 @@ describe('package asset route', () => {
     const { both } = await composeHost()
     const url = assetUrl(ASSETS_ID, 'icon.svg')
     const get = await both(url)
-    const opens = opened.filter(entry => entry.path === join(assets, 'icon.svg')).length
+    const opens = reads.paths.filter(path => path === join(assets, 'icon.svg')).length
 
     expect(await both(url, { headers: { 'if-none-match': '"icon.svg"' } }))
       .toEqual({ status: 304, headers: get.headers, body: Buffer.alloc(0) })
-    expect(opened.filter(entry => entry.path === join(assets, 'icon.svg'))).toHaveLength(opens)
+    expect(reads.paths.filter(path => path === join(assets, 'icon.svg'))).toHaveLength(opens)
     expect(await both(url, { headers: { 'if-none-match': '"photo.png"' } })).toEqual(get)
   })
 
-  it('streams an asset spanning several read chunks intact through both carriers', async () => {
+  it('serves an asset spanning several read chunks intact through both carriers', async () => {
     const assets = writeFixture()
     // Several default 64 KiB read-stream chunks; small enough for the deep body comparison.
     const large = Buffer.alloc(160 * 1024, 7)
@@ -257,40 +262,32 @@ describe('package asset route', () => {
     expect(answer.body.equals(large)).toBe(true)
   })
 
-  it('logs nothing when the browser cancels a streamed asset response', async () => {
+  it('returns an HTTP error, never a successful truncated response, when reading the resolved asset fails', async () => {
     const assets = writeFixture()
-    const file = writeFile(join(assets, 'large.png'), Buffer.alloc(8 * 1024 * 1024, 7))
-    const { port, warnings } = await composeHost()
+    const { both, http, service } = await composeHost()
+    const file = join(assets, 'photo.png')
+    const url = assetUrl(ASSETS_ID, 'photo.png')
+    reads.failures.set(file, Object.assign(new Error('simulated read failure'), { code: 'EIO' }))
 
-    await new Promise<void>((resolve) => {
-      const outgoing = request({ host: '127.0.0.1', port, path: assetUrl(ASSETS_ID, 'large.png'), agent: false }, (res) => {
-        res.once('data', () => {
-          outgoing.destroy()
-          resolve()
-        })
-      })
-      // The destroyed request reports its own abort; the cancellation is the point of the test.
-      outgoing.on('error', () => undefined)
-      outgoing.on('close', () => { resolve() })
-      outgoing.end()
-    })
-    const stream = opened.findLast(entry => entry.path === file)?.stream
-    if (stream === undefined) throw new Error('the asset route opened no file stream')
-    // The cancelled response body closes the file stream; only the close matters here.
-    if (!stream.closed) await new Promise<void>((resolve) => { stream.once('close', () => { resolve() }) })
-    // The webserver settles the cancelled exchange in the turn after the file stream closes; nothing is logged then.
-    await new Promise(resolve => setImmediate(resolve))
-    expect(warnings).toEqual([])
+    const answer = await http(url)
+    expect(answer.status).toBe(400)
+    expect(answer.body).toHaveLength(0)
+    await expect(service.fetchBundle(new Request(`http://localhost${url}`))).rejects.toThrow('simulated read failure')
+
+    // A file that vanished after resolution is absent, not an internal read failure.
+    reads.failures.set(file, Object.assign(new Error('vanished'), { code: 'ENOENT' }))
+    expect(await both(url)).toEqual({ status: 404, headers: {}, body: Buffer.alloc(0) })
   })
 
-  it('closes the file stream when a shell-carrier body is cancelled', async () => {
+  it('holds the complete asset body from one read without opening a lazy stream', async () => {
     const assets = writeFixture()
     const { service } = await composeHost()
+    const file = join(assets, 'photo.png')
+    const before = reads.paths.filter(path => path === file).length
     const response = await service.fetchBundle(new Request(`http://localhost${assetUrl(ASSETS_ID, 'photo.png')}`))
-    const body = opened.findLast(entry => entry.path === join(assets, 'photo.png'))?.stream
-
-    await response.body?.cancel()
-    expect(body?.destroyed).toBe(true)
+    expect(reads.paths.filter(path => path === file)).toHaveLength(before + 1)
+    expect(Buffer.from(await response.arrayBuffer())).toEqual(PNG)
+    expect(reads.paths.at(-1)).toBe(file)
   })
 
   const base = `/plugins/${ASSETS_ID}/assets`

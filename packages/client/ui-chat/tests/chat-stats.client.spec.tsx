@@ -60,10 +60,12 @@ describe('composer stats pills', () => {
 
   /** A whole-log sessionStats value: zeros plus overrides. */
   function sessionStats(overrides: Partial<SessionStatsProjection>): SessionStatsProjection {
-    return {
+    const { recent10Turns, ...wholeOverrides } = overrides
+    const whole = {
       turns: 0, steps: 0, llmMs: 0, toolMs: 0, ttftMs: 0, ttftSteps: 0, decodeMs: 0, decodeTokens: 0,
-      ...overrides,
+      ...wholeOverrides,
     }
+    return { ...whole, recent10Turns: recent10Turns ?? whole }
   }
 
   /** Stub the projection seat: a key-addressed table of whole values. */
