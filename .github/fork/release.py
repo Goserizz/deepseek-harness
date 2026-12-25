@@ -55,19 +55,33 @@ def api(url):
 
 
 def latest_official(requested=None):
-    tags = api('https://registry.npmjs.org/-/package/@deepseek-ai%2fdsh/dist-tags')
-    if not isinstance(tags, dict) or not isinstance(tags.get('latest'), str):
-        raise ReleaseError('npm latest dist-tag unavailable')
-    latest = tags['latest']
-    version_key(latest)
-    target = requested or latest
-    version_key(target)
-    if requested and requested != latest:
-        raise ReleaseError(f'requested {requested} is not npm latest {latest}; refusing to guess another channel')
-    tag = TAG.format(target)
-    release = api(f'https://api.github.com/repos/deepseek-ai/deepseek-harness/releases/tags/{urllib.parse.quote(tag)}')
-    if not release or release.get('draft') or release.get('tag_name') != tag:
-        raise ReleaseError(f'official release {tag} is not published')
+    # Follow the repository's newest published release on every official
+    # channel (stable, rc, next, alpha). npm dist-tags advance separately;
+    # pinning this to `latest` would silently skip newer official prereleases.
+    prefix = 'dsh-v'
+    if requested:
+        version_key(requested)
+        tag = TAG.format(requested)
+        release = api(f'https://api.github.com/repos/deepseek-ai/deepseek-harness/releases/tags/{urllib.parse.quote(tag)}')
+        if not release or release.get('draft') or release.get('prerelease') is None or release.get('tag_name') != tag:
+            raise ReleaseError(f'official release {tag} is not published')
+        return requested, tag, str(release.get('html_url', ''))
+    releases = api('https://api.github.com/repos/deepseek-ai/deepseek-harness/releases?per_page=100')
+    if not isinstance(releases, list):
+        raise ReleaseError('official release feed unavailable')
+    candidates = []
+    for release in releases:
+        tag = release.get('tag_name', '')
+        if release.get('draft') or release.get('prerelease') is None or not tag.startswith(prefix):
+            continue
+        version = tag[len(prefix):]
+        try:
+            candidates.append((version_key(version), version, tag, release))
+        except ReleaseError:
+            continue
+    if not candidates:
+        raise ReleaseError('no published official dsh release found')
+    _, target, tag, release = max(candidates)
     return target, tag, str(release.get('html_url', ''))
 
 
