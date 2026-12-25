@@ -148,9 +148,9 @@ def sync(args):
         raise ReleaseError('no previously verified maintenance branch to replay')
     _, previous, previous_sha = max(baselines)
     previous_tag = TAG.format(previous)
-    if not git('rev-parse', '--verify', f'{previous_tag}^{{commit}}', check=False):
+    if git('rev-parse', '--verify', f'{previous_tag}^{{commit}}', check=False).returncode != 0:
         git('fetch', '--no-tags', UPSTREAM, f'+refs/tags/{previous_tag}:refs/tags/{previous_tag}')
-    if not git('rev-parse', '--verify', f'{previous_tag}^{{commit}}', check=False):
+    if git('rev-parse', '--verify', f'{previous_tag}^{{commit}}', check=False).returncode != 0:
         raise ReleaseError(f'previous official tag {previous_tag} is unavailable')
     branch = f'refs/heads/candidates/{target}'
     git('fetch', '--no-tags', fork, f'+refs/heads/maintenance/{previous}:refs/remotes/fork-maintenance/{previous}')
@@ -168,9 +168,14 @@ def sync(args):
         detail = ', '.join(conflicts[:12]) or (rebase.stderr or rebase.stdout).strip()[-600:]
         raise ReleaseError(f'patch replay conflict on {tag}; nothing published for installation. Resolve: {detail}')
     tip = git('rev-parse', 'HEAD')
-    parent = git('rev-parse', 'HEAD^')
     manifest = json.loads(Path('package.json').read_bytes())
-    if manifest.get('version') != target or parent != official:
+    replayed = git('rev-list', '--first-parent', f'{official}..{tip}').splitlines()
+    base_ok = (
+        git('merge-base', '--is-ancestor', official, tip, check=False).returncode == 0
+        and len(replayed) >= 1
+        and git('rev-parse', f'{replayed[-1]}^') == official
+    )
+    if manifest.get('version') != target or not base_ok:
         raise ReleaseError('replayed commit does not target the verified official release exactly')
     if not git('diff', f'{official}..HEAD', '--name-only').splitlines():
         raise ReleaseError('replayed release contains no maintained changes')

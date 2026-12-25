@@ -34,6 +34,7 @@ jobs:
       proceed: ${{ steps.sync.outputs.proceed }}
       version: ${{ steps.sync.outputs.version }}
       commit: ${{ steps.sync.outputs.commit }}
+      upstream_commit: ${{ steps.sync.outputs.upstream_commit }}
       candidate_branch: ${{ steps.sync.outputs.candidate_branch }}
       previous_version: ${{ steps.sync.outputs.previous_version }}
     steps:
@@ -73,7 +74,7 @@ jobs:
         run: |
           git switch --detach "${{ steps.sync.outputs.commit }}"
           bash "$RUNNER_TEMP/verify-patch.sh" "${{ steps.sync.outputs.version }}"
-          git diff --name-only "${{ steps.sync.outputs.commit }}^" "${{ steps.sync.outputs.commit }}" > "$RUNNER_TEMP/maintained-files.txt"
+          git diff --name-only "${{ steps.sync.outputs.upstream_commit }}" "${{ steps.sync.outputs.commit }}" > "$RUNNER_TEMP/maintained-files.txt"
       - uses: actions/upload-artifact@v7.0.1
         if: steps.sync.outputs.proceed == 'true'
         with:
