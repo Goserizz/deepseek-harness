@@ -237,3 +237,5 @@ jobs:
 # Follow every published official channel, including that channel's prerelease tag.
 
 # Trigger enabled fork workflow for the official 0.4.0-alpha.1 release.
+
+# Retry preparation after automation became the default branch.
