@@ -234,3 +234,4 @@ jobs:
           fi
 
 # Only the local Mac builds artifacts; GitHub tests source and certifies its maintenance branch.
+# Follow every published official channel, including that channel's prerelease tag.
