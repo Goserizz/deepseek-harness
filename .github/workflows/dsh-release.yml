@@ -3,7 +3,7 @@ name: DSH maintained release
 # Keep this workflow on the fork's automation default branch. An upstream mirror is never its default branch.
 on:
   schedule:
-    - cron: '0 1 * * *'
+    - cron: '23 23 * * *'
   workflow_dispatch:
     inputs:
       version:
@@ -132,7 +132,7 @@ jobs:
           packages/session/session-persistence-jsonl/tests/multi-edge-publication.spec.ts
           packages/session/session-persistence-jsonl/tests/fork-delivery.spec.ts
           packages/session/session-stats/tests
-          packages/client/modules/tests/package-assets.client.spec.ts
+          packages/client/modules/tests/package-assets.host.spec.ts
           packages/experimental/client-ui-stats/tests/stats-totals.client.spec.ts
 
   candidate-ready:

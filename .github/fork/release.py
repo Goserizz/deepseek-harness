@@ -11,7 +11,7 @@ import urllib.parse
 
 UPSTREAM = 'https://github.com/deepseek-ai/deepseek-harness.git'
 FORK = 'Goserizz/deepseek-harness'
-VERSION = re.compile(r'(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(rc|alpha)\.([1-9]\d*))?\Z')
+VERSION = re.compile(r'(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(alpha|beta|next|rc)\.([1-9]\d*))?\Z')
 TAG = 'dsh-v{}'
 MAINTAINED_RELEASE = 'dsh-fork-v{}'
 GIT_ENV = {**os.environ, 'GIT_TERMINAL_PROMPT': '0', 'GIT_ASKPASS': '/bin/false'}
@@ -32,7 +32,7 @@ def version_key(value):
     if not VERSION.fullmatch(value):
         raise ReleaseError(f'unsupported release version: {value}')
     major, minor, patch, channel, number = VERSION.fullmatch(value).groups()
-    return (int(major), int(minor), int(patch), 0 if channel is None else -1, {'alpha': 1, 'rc': 2}.get(channel, 3), int(number or 0))
+    return (int(major), int(minor), int(patch), 0 if channel is None else -1, {'alpha': 1, 'beta': 2, 'next': 3, 'rc': 4}.get(channel, 5), int(number or 0))
 
 
 def api(url):
@@ -136,7 +136,7 @@ def sync(args):
     fork = args.remote or f'https://github.com/{FORK}.git'
     verified_ref = f'refs/heads/maintenance/{target}'
     verified = git('ls-remote', fork, verified_ref).split()
-    if verified:
+    if verified and not args.force:
         # GitHub certifies source after tests; packages are built only on the opted-in Mac.
         write_outputs({'proceed': 'false', 'version': target, 'verified_commit': verified[0]})
         summarize(target, tag, verified[0], verified_ref, '', up_to_date=True)
@@ -163,7 +163,7 @@ def sync(args):
     git('switch', '--detach', f'{tag}^{{commit}}')
     rebase = git('-c', 'user.name=DSH Fork Maintainer', '-c', 'user.email=41898282+github-actions[bot]@users.noreply.github.com', 'rebase', '--onto', f'{tag}^{{commit}}', f'{previous_tag}^{{commit}}', previous_sha, check=False)
     if rebase.returncode:
-        conflicts = git('diff', '--name-only', '--diff-filter=U', check=False).splitlines()
+        conflicts = git('diff', '--name-only', '--diff-filter=U', check=False).stdout.splitlines()
         git('rebase', '--abort', check=False)
         detail = ', '.join(conflicts[:12]) or (rebase.stderr or rebase.stdout).strip()[-600:]
         raise ReleaseError(f'patch replay conflict on {tag}; nothing published for installation. Resolve: {detail}')
@@ -216,8 +216,8 @@ def finalize(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    check = commands.add_parser('sync', help='check npm/release and replay maintained commits onto the latest release')
-    check.add_argument('--target', help='optional explicit version; must equal npm latest')
+    check = commands.add_parser('sync', help='check official GitHub releases and replay maintained commits onto the latest release')
+    check.add_argument('--target', help='optional explicit official release version')
     check.add_argument('--remote', help='override fork git URL for isolated tests')
     check.add_argument('--force', action='store_true', help='ignore an already published fork release')
     check.set_defaults(action=sync)
