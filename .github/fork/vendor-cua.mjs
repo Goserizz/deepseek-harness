@@ -25,7 +25,22 @@ const registry = 'https://registry.npmjs.org/'
 mkdirSync(cache,{recursive:true})
 function cached(name,url) {
   const file = join(cache,name)
-  if (!existsSync(file)) execFileSync('/usr/bin/curl',['-q','--proto','=https','-fsSL','--remove-on-error','--retry','3','--max-time','120',url,'-o',file])
+  if (!existsSync(file)) {
+    let lastError
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      try {
+        rmSync(file,{force:true})
+        execFileSync('/usr/bin/curl',['-q','--proto','=https','-fsSL','--remove-on-error','--retry','3','--retry-connrefused','--max-time','120',url,'-o',file])
+        lastError = undefined
+        break
+      } catch (error) {
+        lastError = error
+        rmSync(file,{force:true})
+        if (attempt < 5) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,1500*attempt)
+      }
+    }
+    if (lastError) throw lastError
+  }
   return file
 }
 const manifest = JSON.parse(readFileSync(cached('manifest.json',registry+'@deepseek-ai%2Fdsh-cua-macos/'+encodeURIComponent(version)),'utf8'))
